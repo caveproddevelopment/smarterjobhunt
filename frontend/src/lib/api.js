@@ -56,6 +56,7 @@ export async function fetchJobs(filters) {
   const params = new URLSearchParams()
   if (filters.title) params.set('title', filters.title)
   if (filters.postedDays) params.set('posted_days', filters.postedDays)
+  if (filters.firstSeen) params.set('first_seen', filters.firstSeen)
   // Handle companyTypes as an array - append each type
   if (filters.companyTypes && filters.companyTypes.length > 0) {
     for (const companyType of filters.companyTypes) {
@@ -218,7 +219,7 @@ export async function fetchTitleVariants(title) {
 // Powers the "See Variants" pills on the Job Listings page.
 export async function fetchVariantCounts(
   variantTitles,
-  { postedDays, companyTypes, location, radiusMiles, remote } = {}
+  { postedDays, companyTypes, location, radiusMiles, remote, firstSeen } = {}
 ) {
   if (!variantTitles || variantTitles.length === 0) return {}
   const params = new URLSearchParams()
@@ -226,6 +227,7 @@ export async function fetchVariantCounts(
     params.append('variant_title', variantTitle)
   }
   if (postedDays) params.set('posted_days', postedDays)
+  if (firstSeen) params.set('first_seen', firstSeen)
   if (companyTypes && companyTypes.length > 0) {
     for (const companyType of companyTypes) {
       params.append('company_type', companyType)
