@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import date
 
 from flask import Blueprint, g, jsonify, request
 
@@ -26,6 +27,22 @@ COMPANY_TYPES = {"funded", "fortune500", "indianmajor", "midsize", "healthcare",
 # Job lists are paged 20 at a time and no request can get more than that,
 # so the full listing can't be pulled (and exported) in one go.
 PAGE_SIZE = 20
+
+
+def _first_seen_arg():
+    """?first_seen=YYYY-MM-DD from a HyperPosting link: jobs our scraper
+    first saw on that day (UTC). jobs.scraped_at is set when a job is first
+    promoted into jobs and isn't changed by later scrapes (only the
+    reactivate step resets it). Returns a date, or None when missing or not
+    a real date -- a bad value is ignored rather than erroring, same as an
+    unknown company_type."""
+    raw = request.args.get("first_seen", "").strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
 
 
 def _paging_args():
@@ -480,6 +497,11 @@ def list_jobs():
         where.append("j.date_posted >= CURRENT_DATE - %s::interval")
         params.append(f"{int(posted_days)} days")
 
+    first_seen = _first_seen_arg()
+    if first_seen:
+        where.append("(j.scraped_at AT TIME ZONE 'UTC')::date = %s")
+        params.append(first_seen)
+
     # Handle multiple company types - filter to only valid ones
     valid_company_types = [ct for ct in company_types if ct in COMPANY_TYPES]
     if valid_company_types:
@@ -667,6 +689,11 @@ def variant_counts():
     if posted_days:
         where.append("j.date_posted >= CURRENT_DATE - %s::interval")
         params.append(f"{int(posted_days)} days")
+
+    first_seen = _first_seen_arg()
+    if first_seen:
+        where.append("(j.scraped_at AT TIME ZONE 'UTC')::date = %s")
+        params.append(first_seen)
 
     # Handle multiple company types - filter to only valid ones
     valid_company_types = [ct for ct in company_types if ct in COMPANY_TYPES]
