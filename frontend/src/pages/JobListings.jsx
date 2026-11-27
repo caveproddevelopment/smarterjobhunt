@@ -91,17 +91,24 @@ export default function JobListings() {
   // only honor it when it's one of the real, known databases, so a
   // malformed/unknown value quietly falls back to the default instead of
   // producing a broken-looking filter state.
-  const companyTypeParam = searchParams.get('company_type')
+  // HyperPosting links say ?segment= instead of ?company_type= -- same thing.
+  const companyTypeParam = searchParams.get('company_type') || searchParams.get('segment')
   const linkedCompanyType =
     companyTypeParam && COMPANY_TYPE_LABELS[companyTypeParam] ? companyTypeParam : null
+  // HyperPosting links also carry ?location=<city> and ?firstseen=YYYY-MM-DD
+  // (jobs our scraper first saw that day). A malformed date is ignored.
+  const linkedLocation = (searchParams.get('location') || '').trim()
+  const firstSeenParam = (searchParams.get('firstseen') || '').trim()
+  const linkedFirstSeen = /^\d{4}-\d{2}-\d{2}$/.test(firstSeenParam) ? firstSeenParam : ''
 
   const [filters, setFilters] = useState({
     title: searchParams.get('title') || '',
     postedDays: '',
     companyTypes: linkedCompanyType ? [linkedCompanyType] : [DEFAULT_COMPANY_TYPE],
     remote: DEFAULT_REMOTE_MODE,
-    location: '',
+    location: linkedLocation,
     radiusMiles: DEFAULT_RADIUS_MILES,
+    firstSeen: linkedFirstSeen,
   })
   const [appliedFilters, setAppliedFilters] = useState(filters)
   // What the backend made of the Location box for the current results --
@@ -282,6 +289,7 @@ export default function JobListings() {
                 remote: appliedFilters.remote,
                 location: appliedFilters.location,
                 radiusMiles: appliedFilters.radiusMiles,
+                firstSeen: appliedFilters.firstSeen,
                 variantTitles: [selectedVariant],
               }
             : { ...appliedFilters, variantTitles: variants }
@@ -375,7 +383,7 @@ export default function JobListings() {
   // that pill too, not just the variants.
   useEffect(() => {
     if (!showVariants || titleVariants.length === 0) return
-    const key = `${appliedFilters.title}|||${appliedFilters.postedDays}|||${(appliedFilters.companyTypes || []).join(',')}|||${appliedFilters.location || ''}|||${appliedFilters.radiusMiles}|||${appliedFilters.remote}`
+    const key = `${appliedFilters.title}|||${appliedFilters.postedDays}|||${(appliedFilters.companyTypes || []).join(',')}|||${appliedFilters.location || ''}|||${appliedFilters.radiusMiles}|||${appliedFilters.remote}|||${appliedFilters.firstSeen || ''}`
     if (variantCountsKeyRef.current === key) return
 
     let cancelled = false
@@ -387,6 +395,7 @@ export default function JobListings() {
       location: appliedFilters.location,
       radiusMiles: appliedFilters.radiusMiles,
       remote: appliedFilters.remote,
+      firstSeen: appliedFilters.firstSeen,
     })
       .then((counts) => {
         if (cancelled) return
@@ -412,6 +421,7 @@ export default function JobListings() {
     appliedFilters.location,
     appliedFilters.radiusMiles,
     appliedFilters.remote,
+    appliedFilters.firstSeen,
   ])
 
   // Total jobs per company database, unfiltered -- fetched once on mount
@@ -452,7 +462,7 @@ export default function JobListings() {
     // If the user arrived here with a title or company database from the
     // landing page (or any other explicit ?title=/?company_type= link),
     // that takes priority — don't let saved account defaults overwrite it.
-    if (searchParams.get('title') || linkedCompanyType) return
+    if (searchParams.get('title') || linkedCompanyType || linkedLocation || linkedFirstSeen) return
 
     // Coming back: pre-fill their last title search (saved by the backend
     // on every search), falling back to the default title they set.
