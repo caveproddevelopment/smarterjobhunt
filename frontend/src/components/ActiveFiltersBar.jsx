@@ -63,6 +63,20 @@ export default function ActiveFiltersBar({
       clear: () => onChange({ ...filters, postedDays: '' }),
     })
   }
+  // ?firstseen= from a HyperPosting link: only jobs first found that day.
+  if (filters.firstSeen) {
+    const [y, m, d] = filters.firstSeen.split('-').map(Number)
+    const day = new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC',
+    })
+    restChips.push({
+      key: 'firstSeen',
+      label: `New on ${day}`,
+      clear: () => onChange({ ...filters, firstSeen: '' }),
+    })
+  }
   // Display chips for selected company types - multiple types can be selected
   if (filters.companyTypes && filters.companyTypes.length > 0) {
     const companyTypeLabels = filters.companyTypes.map((type) => COMPANY_TYPE_LABELS[type])
