@@ -1,0 +1,147 @@
+"""Database tests for run_daily_cycle.py against a real Postgres. The scraper
+and backfill subprocesses are faked. Skipped unless SJH_TEST_DATABASE_URL
+points at a disposable database; never point this at production."""
+import os
+import uuid
+from urllib.parse import quote
+
+import pytest
+
+psycopg2 = pytest.importorskip("psycopg2")
+
+import run_daily_cycle as D
+
+BASE_URL = os.environ.get("SJH_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not BASE_URL, reason="SJH_TEST_DATABASE_URL not set")
+
+DDL = """
+CREATE TABLE companies (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, company_type TEXT,
+    extra_company_types TEXT[] NOT NULL DEFAULT '{}', listing_status TEXT DEFAULT 'active');
+CREATE TABLE jobs (
+    id SERIAL PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
+    title TEXT NOT NULL, department TEXT, location TEXT,
+    date_posted DATE NOT NULL DEFAULT CURRENT_DATE, source_url TEXT, raw_text TEXT,
+    is_active BOOLEAN NOT NULL DEFAULT true, scraped_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX ON jobs (company_id, source_url) WHERE source_url IS NOT NULL;
+CREATE TABLE jobs_staging (
+    id SERIAL PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
+    title TEXT NOT NULL, department TEXT, location TEXT,
+    date_posted DATE NOT NULL DEFAULT CURRENT_DATE, source_url TEXT, raw_text TEXT,
+    scraped_at TIMESTAMPTZ NOT NULL DEFAULT now(), batch_id UUID NOT NULL,
+    review_status TEXT NOT NULL DEFAULT 'pending', reject_reason TEXT, promoted_at TIMESTAMPTZ);
+CREATE TABLE description_fetch_failures (company_id INTEGER, source_url TEXT, last_error TEXT);
+"""
+
+
+@pytest.fixture
+def db():
+    schema = "t_" + uuid.uuid4().hex[:10]
+    admin = psycopg2.connect(BASE_URL)
+    admin.autocommit = True
+    admin.cursor().execute(f"CREATE SCHEMA {schema}")
+    sep = "&" if "?" in BASE_URL else "?"
+    url = f"{BASE_URL}{sep}options={quote('-csearch_path=' + schema)}"
+    conn = psycopg2.connect(url)
+    conn.cursor().execute(DDL)
+    conn.commit()
+    yield url, conn
+    conn.close()
+    admin.cursor().execute(f"DROP SCHEMA {schema} CASCADE")
+    admin.close()
+
+
+def fake_tools(conn, calls, scrape_results):
+    """scrape_results[n] = list of (company, url, text) rows scrape n adds."""
+    cur = conn.cursor()
+
+    def call(cmd, cwd=None):
+        calls.append(cmd[1:])
+        if cmd[1] == "run_ingestion_db_async.py":
+            n = sum(1 for c in calls if c[0] == "run_ingestion_db_async.py")
+            for name, url, text in scrape_results.get(n, []):
+                cur.execute("INSERT INTO jobs_staging (company_id, title, source_url, raw_text, batch_id) "
+                            "SELECT id, 'Engineer', %s, %s, %s FROM companies WHERE name=%s",
+                            (url, text, str(uuid.uuid4()), name))
+        else:  # backfill: fills every description except URLs containing 'nodesc'
+            cur.execute("UPDATE jobs_staging SET raw_text = 'A real description of the job, '"
+                        " || repeat('details ', 20) WHERE raw_text IS NULL AND source_url NOT LIKE '%%nodesc%%'")
+        conn.commit()
+        return 0
+    return call
+
+
+def test_full_cycle_stops_at_awaiting_approval(db, monkeypatch):
+    url, conn = db
+    cur = conn.cursor()
+    cur.executemany("INSERT INTO companies (name, company_type) VALUES (%s, 'creative_jobs')",
+                    [("A",), ("B",), ("C",), ("D",)])
+    cur.execute("INSERT INTO companies (name, company_type) VALUES ('X', 'healthcare')")
+    cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
+                "SELECT id, 'Old', 'a/live', 'x' FROM companies WHERE name='A'")
+    conn.commit()
+    calls = []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {
+        1: [("A", "a/live", None), ("A", "a/new", None), ("A", "a/new", None), ("A", "a/menu", None)],
+        2: [("B", "b/1", None)],                     # B recovered on the 2nd scrape
+        3: [("C", "c/nodesc", None)],                # C on the 3rd, but no description
+    }))
+    rc = D.main(["--company-type", "creative_jobs", "--database-url", url])
+    assert rc == 0
+
+    scrapes = [c for c in calls if c[0] == "run_ingestion_db_async.py"]
+    assert len(scrapes) == 3
+    assert "--companies-file" in scrapes[1] and "--companies-file" in scrapes[2]
+    assert open("/tmp/daily_retry_2.txt").read().split() == ["B", "C", "D"]
+    assert open("/tmp/daily_retry_3.txt").read().split() == ["C", "D"]
+    backfills = [c for c in calls if c[0] == "run_description_backfill.py"]
+    assert len(backfills) == 2 and "--per-host" in backfills[1]
+
+    cur.execute("SELECT status, step, stats FROM pipeline_runs")
+    status, step, stats = cur.fetchone()
+    assert (status, step) == ("awaiting_approval", "awaiting_approval")
+    assert stats["zero_job_companies"] == ["D"]
+    assert stats["final"]["ready_to_promote"] == 3          # a/new, a/menu, b/1
+    cur.execute("SELECT source_url, review_status, reject_reason FROM jobs_staging ORDER BY id")
+    rows = cur.fetchall()
+    assert ("a/live", "rejected", "already in jobs") in rows
+    assert ("c/nodesc", "rejected", "no description after backfill") in rows
+    assert sum(1 for r in rows if r[0] == "a/new" and r[1] == "approved") == 1
+    # live site untouched
+    cur.execute("SELECT count(*) FROM jobs")
+    assert cur.fetchone()[0] == 1
+
+
+def test_next_day_skips_while_waiting_for_approval(db, monkeypatch):
+    url, conn = db
+    cur = conn.cursor()
+    cur.execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    calls = []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {1: [("A", "a/1", None)]}))
+    D.main(["--company-type", "funded", "--database-url", url])
+    calls.clear()
+    D.main(["--company-type", "funded", "--database-url", url])
+    assert calls == []
+    cur.execute("SELECT status, note FROM pipeline_runs ORDER BY id DESC LIMIT 1")
+    status, note = cur.fetchone()
+    assert status == "skipped" and "waiting for approval" in note
+
+
+def test_empty_first_scrape_marks_run_failed(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, [], {}))
+    with pytest.raises(RuntimeError):
+        D.main(["--company-type", "funded", "--database-url", url])
+    cur = conn.cursor()
+    cur.execute("SELECT status FROM pipeline_runs")
+    assert cur.fetchone()[0] == "failed"
+
+
+def test_rotation_follows_ist_weekday(monkeypatch):
+    monkeypatch.delenv("DAILY_ROTATION", raising=False)
+    assert D.pick_type("healthcare") == "healthcare"
+    assert D.pick_type(None) in D.DEFAULT_ROTATION
+    monkeypatch.setenv("DAILY_ROTATION", ",".join(["funded"] * 7))
+    assert D.pick_type(None) == "funded"
