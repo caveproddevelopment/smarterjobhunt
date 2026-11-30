@@ -1,4 +1,5 @@
 from flask import Blueprint, jsonify, request
+from psycopg2.extras import Json as psycopg2_json
 
 from auth_utils import require_admin_key
 from db.connection import get_cursor
@@ -281,3 +282,268 @@ def promote():
             "promoted": promoted_count,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Daily-cycle review: agent/run_daily_cycle.py scrapes one company type a day,
+# cleans and backfills it, approves rows with a real description and stops
+# with its pipeline_runs row at 'awaiting_approval'. Nothing on the live site
+# changes until an admin calls approve-all below.
+# ---------------------------------------------------------------------------
+
+RUNS_DDL = """
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id            SERIAL PRIMARY KEY,
+    company_type  TEXT NOT NULL,
+    status        TEXT NOT NULL,
+    step          TEXT,
+    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at   TIMESTAMPTZ,
+    stats         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    note          TEXT,
+    approved_at   TIMESTAMPTZ,
+    approved_by   TEXT,
+    result        JSONB
+);
+CREATE TABLE IF NOT EXISTS jobs_gone_log (
+    job_id      INTEGER NOT NULL,
+    company_id  INTEGER NOT NULL,
+    title       TEXT,
+    source_url  TEXT,
+    run_id      INTEGER,
+    logged_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+# Which companies' live jobs the batch speaks for, and how many of their
+# active jobs are no longer listed. A company is "protected" (none of its
+# jobs deactivated) when most of its active jobs vanished at once -- that is
+# almost always a partial scrape, not a company that stopped hiring.
+COMPANY_STATS_CTE = """
+WITH seen AS (
+    SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL
+), cstat AS (
+    SELECT j.company_id,
+           count(*) AS active,
+           count(*) FILTER (WHERE s.company_id IS NULL) AS gone,
+           count(*) FILTER (WHERE s.company_id IS NOT NULL) AS seen_now
+    FROM jobs j
+    LEFT JOIN seen s ON s.company_id = j.company_id AND s.source_url = j.source_url
+    WHERE j.is_active AND j.company_id IN (SELECT company_id FROM seen)
+    GROUP BY j.company_id
+), cflag AS (
+    SELECT *, (gone >= 10 AND gone * 2 >= active AND seen_now * 2 < gone) AS protected
+    FROM cstat
+)
+"""
+
+GONE_JOBS_SQL = COMPANY_STATS_CTE + """
+SELECT j.id, j.company_id, j.title, j.source_url
+FROM jobs j JOIN cflag c ON c.company_id = j.company_id AND NOT c.protected
+WHERE j.is_active
+  AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.company_id = j.company_id AND s.source_url = j.source_url)
+"""
+
+
+def _manual_removal_filter(cur):
+    """Jobs removed by hand (not just 'gone') must never be reactivated."""
+    clauses = []
+    cur.execute("SELECT to_regclass('deactivated_nonjob_pages_20261117') IS NOT NULL AS ok")
+    if cur.fetchone()["ok"]:
+        clauses.append("j.id NOT IN (SELECT id FROM deactivated_nonjob_pages_20261117 WHERE id IS NOT NULL)")
+    cur.execute("SELECT to_regclass('cleanup_20261120') IS NOT NULL AS ok")
+    if cur.fetchone()["ok"]:
+        clauses.append("j.id NOT IN (SELECT id FROM cleanup_20261120 WHERE id IS NOT NULL "
+                       "AND coalesce(reason, '') NOT LIKE 'gone\\_%%')")
+    return "".join(" AND " + c for c in clauses)
+
+
+# Inactive jobs that are listed again (used as "FROM <this>" in an UPDATE and
+# as "FROM jobs j, <this>" in the preview count).
+REACTIVATE_WHERE = """
+(SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL) s
+WHERE j.company_id = s.company_id AND j.source_url = s.source_url AND NOT j.is_active
+  AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''
+"""
+
+
+def _latest_run(cur, for_update=False):
+    cur.execute(RUNS_DDL)
+    cur.execute("SELECT * FROM pipeline_runs WHERE status <> 'skipped' ORDER BY id DESC LIMIT 1"
+                + (" FOR UPDATE" if for_update else ""))
+    return cur.fetchone()
+
+
+@bp.get("/review")
+@require_admin_key
+def review_summary():
+    """Everything the admin panel needs to decide on today's batch: the run
+    and its step, what approve-all would do to the live site, and a
+    per-company breakdown (sharp drops flagged as protected)."""
+    cur = get_cursor()
+    run = _latest_run(cur)
+    cur.connection.commit()
+    cur.execute(
+        """SELECT count(*) AS staged,
+                  count(*) FILTER (WHERE review_status = 'approved' AND promoted_at IS NULL) AS ready,
+                  count(*) FILTER (WHERE review_status = 'pending') AS pending,
+                  count(*) FILTER (WHERE review_status = 'rejected') AS rejected
+           FROM jobs_staging""")
+    counts = cur.fetchone()
+    cur.execute("""SELECT reject_reason AS reason, count(*) AS n FROM jobs_staging
+                   WHERE review_status = 'rejected' GROUP BY 1 ORDER BY 2 DESC""")
+    rejected = cur.fetchall()
+
+    filt = _manual_removal_filter(cur)
+    cur.execute("SELECT count(*) AS n FROM jobs j, " + REACTIVATE_WHERE + filt)
+    reactivate = cur.fetchone()["n"]
+    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g")
+    deactivate = cur.fetchone()["n"]
+
+    cur.execute(
+        COMPANY_STATS_CTE + """
+        , staged AS (
+            SELECT company_id,
+                   count(*) FILTER (WHERE review_status = 'approved' AND promoted_at IS NULL) AS new_jobs,
+                   count(*) FILTER (WHERE reject_reason = 'already in jobs') AS still_listed,
+                   count(*) FILTER (WHERE review_status = 'rejected'
+                                    AND coalesce(reject_reason, '') <> 'already in jobs') AS rejected
+            FROM jobs_staging GROUP BY company_id
+        )
+        SELECT co.id AS company_id, co.name, st.new_jobs, st.still_listed, st.rejected,
+               coalesce(c.active, 0) AS active_now,
+               CASE WHEN c.protected THEN 0 ELSE coalesce(c.gone, 0) END AS would_deactivate,
+               coalesce(c.gone, 0) AS gone, coalesce(c.protected, false) AS protected
+        FROM staged st JOIN companies co ON co.id = st.company_id
+        LEFT JOIN cflag c ON c.company_id = st.company_id
+        ORDER BY coalesce(c.protected, false) DESC, would_deactivate DESC, st.new_jobs DESC
+        LIMIT 1000""")
+    companies = cur.fetchall()
+    cur.connection.commit()
+
+    return jsonify({
+        "run": run,
+        "can_approve": bool(run and run["status"] == "awaiting_approval" and counts["staged"]),
+        "staging": counts,
+        "rejected_by_reason": rejected,
+        "live_changes": {
+            "promote_new_jobs": counts["ready"],
+            "reactivate_returning_jobs": reactivate,
+            "deactivate_gone_jobs": deactivate,
+            "protected_companies": sum(1 for c in companies if c["protected"]),
+        },
+        "companies": companies,
+    })
+
+
+@bp.get("/runs")
+@require_admin_key
+def list_runs():
+    """Recent daily runs, newest first (skipped days included)."""
+    limit = min(int(request.args.get("limit", 30)), 200)
+    cur = get_cursor()
+    cur.execute(RUNS_DDL)
+    cur.execute("SELECT * FROM pipeline_runs ORDER BY id DESC LIMIT %s", (limit,))
+    rows = cur.fetchall()
+    cur.connection.commit()
+    return jsonify(rows)
+
+
+@bp.post("/approve-all")
+@require_admin_key
+def approve_all():
+    """The admin panel's "Approve all & promote" button. In one transaction:
+    reactivate returning jobs, deactivate jobs no longer listed (protected
+    companies skipped, every deactivation logged in jobs_gone_log), promote
+    every approved row, and empty jobs_staging.
+
+    Body: {"run_id": <id from /review>, "approved_by": "<name>"}. Refused
+    unless that run is the latest one and is 'awaiting_approval', so a batch
+    that is still scraping can't be promoted half-done."""
+    body = request.get_json(silent=True) or {}
+    run_id = body.get("run_id")
+    approved_by = (body.get("approved_by") or request.headers.get("X-Admin-User") or "admin")[:100]
+
+    cur = get_cursor()
+    try:
+        run = _latest_run(cur, for_update=True)
+        if not run or run["id"] != run_id or run["status"] != "awaiting_approval":
+            cur.connection.rollback()
+            return jsonify({"error": "Nothing to approve: that run isn't the latest batch waiting "
+                                     "for approval", "run": run}), 409
+
+        filt = _manual_removal_filter(cur)
+        cur.execute("UPDATE jobs j SET is_active = TRUE, scraped_at = now() FROM " + REACTIVATE_WHERE + filt)
+        reactivated = cur.rowcount
+
+        cur.execute(
+            "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id) "
+            "SELECT g.id, g.company_id, g.title, g.source_url, %s FROM (" + GONE_JOBS_SQL + ") g",
+            (run_id,))
+        cur.execute("UPDATE jobs SET is_active = FALSE WHERE is_active AND id IN "
+                    "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s)", (run_id,))
+        deactivated = cur.rowcount
+
+        cur.execute(
+            """INSERT INTO jobs (company_id, title, department, location, date_posted, source_url, raw_text)
+               SELECT company_id, title, department, location, date_posted, source_url, raw_text
+               FROM jobs_staging WHERE review_status = 'approved' AND promoted_at IS NULL
+               ON CONFLICT (company_id, source_url) WHERE source_url IS NOT NULL DO NOTHING""")
+        promoted = cur.rowcount
+
+        cur.execute("DELETE FROM jobs_staging")
+        cleared = cur.rowcount
+
+        cur.execute("SELECT count(*) AS n FROM jobs WHERE is_active")
+        active_total = cur.fetchone()["n"]
+        cur.execute("""SELECT count(*) AS n FROM jobs
+                       WHERE is_active AND (raw_text IS NULL OR btrim(raw_text) = '')""")
+        no_description = cur.fetchone()["n"]
+
+        result = {
+            "promoted": promoted,
+            "reactivated": reactivated,
+            "deactivated": deactivated,
+            "staging_rows_deleted": cleared,
+            "active_jobs_total": active_total,
+            "active_jobs_without_description": no_description,
+        }
+        cur.execute(
+            """UPDATE pipeline_runs SET status = 'promoted', step = 'promoted', approved_at = now(),
+                      approved_by = %s, result = %s WHERE id = %s""",
+            (approved_by, psycopg2_json(result), run_id))
+        cur.connection.commit()
+    except Exception:
+        cur.connection.rollback()
+        raise
+    return jsonify({"run_id": run_id, **result})
+
+
+@bp.post("/discard")
+@require_admin_key
+def discard_batch():
+    """Throw today's batch away without touching the live site (a bad scrape,
+    or leftovers from a failed run). Body: {"run_id": <id>}. Refused while
+    a run is still scraping."""
+    body = request.get_json(silent=True) or {}
+    run_id = body.get("run_id")
+    cur = get_cursor()
+    try:
+        run = _latest_run(cur, for_update=True)
+        if run and run["status"] == "running":
+            cur.connection.rollback()
+            return jsonify({"error": "A run is still in progress", "run": run}), 409
+        if run and run_id is not None and run["id"] != run_id:
+            cur.connection.rollback()
+            return jsonify({"error": "That run isn't the latest batch", "run": run}), 409
+        cur.execute("DELETE FROM jobs_staging")
+        cleared = cur.rowcount
+        if run and run["status"] in ("awaiting_approval", "failed"):
+            cur.execute("""UPDATE pipeline_runs SET status = 'discarded', approved_at = now(),
+                                  result = %s WHERE id = %s""",
+                        (psycopg2_json({"staging_rows_deleted": cleared}), run["id"]))
+        cur.connection.commit()
+    except Exception:
+        cur.connection.rollback()
+        raise
+    return jsonify({"run_id": run["id"] if run else None, "staging_rows_deleted": cleared})
