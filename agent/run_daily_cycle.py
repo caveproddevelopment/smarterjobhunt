@@ -1,13 +1,26 @@
-"""Daily scrape cycle: one company type per day, stopped before promotion.
+"""Daily scrape cycle: two company types a day, each stopped before promotion.
 
-Railway cron runs this once a day:
+Railway cron runs this every 10 minutes:
 
     python run_daily_cycle.py
 
-Steps (each one is recorded in the pipeline_runs table, so the admin panel
-can show where a run is):
+Each wake-up decides in seconds whether there is anything to do:
 
-  1. scrape_1   normal scrape of every active company of today's type
+  * a run is in progress, or a batch is in jobs_staging (waiting for approval,
+    or leftovers to discard)                          -> exit, nothing to do
+  * today's first type not started and it is past FIRST_RUN_AT (09:30 IST)
+                                                      -> run the first type
+  * today's first type approved (or discarded/failed) -> run the second type
+  * yesterday's first type was approved after midnight and its second type
+    never ran                                         -> run that first
+  * otherwise                                         -> exit, nothing to do
+
+So the second type of the day starts within ~10 minutes of the admin clicking
+"Approve all & promote" on the first.
+
+Each run (recorded in pipeline_runs, so the admin panel can show where it is):
+
+  1. scrape_1   normal scrape of every active company of the type
   2. scrape_2   rescrape the companies that got 0 jobs, slower
   3. scrape_3   rescrape the ones still at 0 jobs, slowest
   4. cleanup    reject junk titles, rows with no link, duplicates and jobs
@@ -22,17 +35,21 @@ can show where a run is):
 Nothing changes on the live site until an admin clicks "Approve all &
 promote" (POST /api/admin/staging/approve-all), which reactivates returning
 jobs, deactivates jobs that are gone, promotes the new jobs and empties
-jobs_staging. If the previous batch is still waiting for approval, today's
-run is skipped so two batches never mix.
+jobs_staging.
+
+The plan (days are India days):
+  DAILY_PLAN        weekly plan, e.g.
+                    "mon=healthcare+indianmajor;tue=funded+midmarket;..."
+                    (a day left out or empty = no scraping that day)
+  DAILY_PLAN_DATES  one-off dates that replace the weekly plan, e.g.
+                    "2026-12-04=fortune500+creative_jobs;2026-12-05="
+  FIRST_RUN_AT      earliest start of a day's first type, IST (default 09:30)
 
 Options:
-    --company-type X     scrape this type instead of today's rotation slot
+    --company-type X     run this type now, ignoring the plan (manual run)
     --max-workers N      concurrent companies in scrape 1 (default 10)
     --backfill-minutes   time cap for backfill 1 (default 240)
     --backfill2-minutes  time cap for backfill 2 (default 120)
-
-The rotation can be overridden with the DAILY_ROTATION env var: seven
-comma-separated company types, Monday first.
 """
 import argparse
 import datetime
@@ -53,9 +70,12 @@ from agent.company_source import company_type_db_values
 HERE = os.path.dirname(os.path.abspath(__file__))
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-# Monday first (datetime.weekday() order).
-DEFAULT_ROTATION = ["fortune500", "healthcare", "indianmajor", "creative_jobs",
-                    "funded", "midmarket", "midsize"]
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+DEFAULT_PLAN = ("mon=healthcare+indianmajor;tue=funded+midmarket;wed=fortune500+creative_jobs;"
+                "thu=healthcare+indianmajor;fri=funded+midmarket;sat=fortune500+creative_jobs;sun=")
+# A slot counts as used once its run reaches any of these (a failed run is not retried
+# automatically; run it by hand with --company-type if needed).
+DONE_STATUSES = ("running", "awaiting_approval", "promoted", "discarded", "failed")
 
 # Short text matching this is a placeholder, not a description. Same pattern
 # as JUNK_DESCRIPTION_SQL in backend/routes/staging.py and
@@ -82,6 +102,8 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     approved_by   TEXT,
     result        JSONB
 );
+ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS plan_date DATE;
+ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS plan_slot INTEGER;
 """
 
 
@@ -90,7 +112,9 @@ def log(msg):
 
 
 class Cycle:
-    def __init__(self, conn, company_type, args):
+    def __init__(self, conn, company_type, args, plan_date=None, plan_slot=None):
+        self.plan_date = plan_date
+        self.plan_slot = plan_slot
         self.conn = conn
         self.cur = conn.cursor()
         self.type = company_type
@@ -111,11 +135,13 @@ class Cycle:
         return n
 
     def start(self):
-        self.cur.execute("INSERT INTO pipeline_runs (company_type, status, step) "
-                         "VALUES (%s, 'running', 'scrape_1') RETURNING id", (self.type,))
+        self.cur.execute("INSERT INTO pipeline_runs (company_type, status, step, plan_date, plan_slot) "
+                         "VALUES (%s, 'running', 'scrape_1', %s, %s) RETURNING id",
+                         (self.type, self.plan_date, self.plan_slot))
         self.run_id = self.cur.fetchone()[0]
         self.conn.commit()
-        log(f"run #{self.run_id}: company type {self.type}")
+        slot = f" (slot {self.plan_slot} of {self.plan_date})" if self.plan_slot else " (manual run)"
+        log(f"run #{self.run_id}: company type {self.type}{slot}")
 
     def save(self, step=None, status=None, note=None, finished=False):
         self.cur.execute(
@@ -313,35 +339,88 @@ class Cycle:
             raise
 
 
-def pick_type(override):
-    if override:
-        return override
-    rotation = [t.strip() for t in os.environ.get("DAILY_ROTATION", "").split(",") if t.strip()]
-    if len(rotation) != 7:
-        rotation = DEFAULT_ROTATION
-    return rotation[datetime.datetime.now(IST).weekday()]
+def parse_plan(text):
+    """'mon=a+b;tue=c' -> {'mon': ['a', 'b'], 'tue': ['c']} (keys lower-cased)."""
+    plan = {}
+    for part in (text or "").replace("\n", ";").split(";"):
+        if "=" not in part:
+            continue
+        key, _, val = part.partition("=")
+        plan[key.strip().lower()] = [t.strip() for t in val.split("+") if t.strip()]
+    return plan
 
 
-def skip_reason(cur):
-    """Why today's run must not start, or None."""
+def plan_for(day, weekly, dates):
+    """Company types planned for an India date: a one-off date entry wins over the weekly plan."""
+    if day.isoformat() in dates:
+        return dates[day.isoformat()]
+    return weekly.get(DAYS[day.weekday()], [])
+
+
+def slot_status(cur, day, slot, ctype):
+    """Status of the run that used this slot, or None. Runs from before plan tracking (no
+    plan_date) count when they were of the same type and started that India day."""
+    cur.execute(
+        """SELECT status FROM pipeline_runs
+           WHERE status = ANY(%s)
+             AND ((plan_date = %s AND plan_slot = %s)
+                  OR (plan_date IS NULL AND company_type = %s
+                      AND (started_at AT TIME ZONE 'Asia/Kolkata')::date = %s))
+           ORDER BY id DESC LIMIT 1""",
+        (list(DONE_STATUSES), day, slot, ctype, day))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def busy_reason(cur):
+    """Why nothing may start now (a run in progress, or a batch in staging), or None."""
+    cur.execute("""SELECT id, company_type FROM pipeline_runs
+                   WHERE status = 'running' AND started_at > now() - interval '30 hours'
+                   ORDER BY id DESC LIMIT 1""")
+    row = cur.fetchone()
+    if row:
+        return f"run #{row[0]} ({row[1]}) is still running"
     cur.execute("SELECT count(*) FROM jobs_staging")
     staged = cur.fetchone()[0]
-    cur.execute("""SELECT id, company_type, status, started_at FROM pipeline_runs
-                   WHERE status IN ('running', 'awaiting_approval', 'failed')
-                   ORDER BY id DESC LIMIT 1""")
-    last = cur.fetchone()
-    if last and last[2] == "running" and last[3] > datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=30):
-        return f"run #{last[0]} ({last[1]}) is still running"
     if staged:
-        if last and last[2] == "awaiting_approval":
-            return (f"run #{last[0]} ({last[1]}) is still waiting for approval -- "
-                    "approve or discard it in the admin panel")
-        return (f"jobs_staging still has {staged} rows from an unfinished run -- "
-                "discard them in the admin panel")
+        cur.execute("""SELECT id, company_type, status FROM pipeline_runs
+                       WHERE status IN ('awaiting_approval', 'failed', 'running')
+                       ORDER BY id DESC LIMIT 1""")
+        row = cur.fetchone()
+        if row and row[2] == "awaiting_approval":
+            return f"run #{row[0]} ({row[1]}) is waiting for approval"
+        return f"jobs_staging has {staged} rows from an unfinished run -- discard them in the admin panel"
     return None
 
 
-def main(argv=None):
+def next_slot(cur, now_ist, weekly, dates, first_run_at):
+    """(date, slot, company_type) to run now, or None.
+
+    Yesterday's second type comes first when yesterday's first type was dealt with
+    (its approval came after midnight). Today's first type waits for first_run_at;
+    the second waits for the first to be approved, discarded or failed (busy_reason
+    already holds it back while that batch is in staging)."""
+    today = now_ist.date()
+    yesterday = today - datetime.timedelta(days=1)
+    for day in (yesterday, today):
+        types = plan_for(day, weekly, dates)
+        for slot, ctype in enumerate(types, start=1):
+            if slot_status(cur, day, slot, ctype):
+                continue
+            if slot == 1:
+                if day == yesterday:
+                    break              # yesterday never started: don't catch up a whole day
+                if now_ist.time() < first_run_at:
+                    return None
+                return day, 1, ctype
+            prev = slot_status(cur, day, slot - 1, types[slot - 2])
+            if prev in ("promoted", "discarded", "failed"):
+                return day, slot, ctype
+            break
+    return None
+
+
+def main(argv=None, now=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--company-type", default=None)
     p.add_argument("--max-workers", type=int, default=10)
@@ -355,15 +434,28 @@ def main(argv=None):
     cur.execute(RUNS_DDL)
     conn.commit()
 
-    ctype = pick_type(args.company_type)
-    reason = skip_reason(cur)
+    reason = busy_reason(cur)
     if reason:
-        cur.execute("""INSERT INTO pipeline_runs (company_type, status, note, finished_at)
-                       VALUES (%s, 'skipped', %s, now())""", (ctype, reason))
-        conn.commit()
-        log(f"skipped {ctype}: {reason}")
+        log(f"nothing to start: {reason}")
         return 0
-    Cycle(conn, ctype, args).run()
+
+    if args.company_type:                       # manual run: ignore the plan
+        Cycle(conn, args.company_type, args).run()
+        return 0
+
+    weekly = parse_plan(os.environ.get("DAILY_PLAN") or DEFAULT_PLAN)
+    dates = parse_plan(os.environ.get("DAILY_PLAN_DATES", ""))
+    hh, _, mm = (os.environ.get("FIRST_RUN_AT") or "09:30").partition(":")
+    first_run_at = datetime.time(int(hh), int(mm or 0))
+    now_ist = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(IST)
+
+    pick = next_slot(cur, now_ist, weekly, dates, first_run_at)
+    if not pick:
+        log(f"nothing to start at {now_ist:%a %Y-%m-%d %H:%M} IST "
+            f"(today's plan: {' + '.join(plan_for(now_ist.date(), weekly, dates)) or 'no scraping'})")
+        return 0
+    day, slot, ctype = pick
+    Cycle(conn, ctype, args, plan_date=day, plan_slot=slot).run()
     return 0
 
 
