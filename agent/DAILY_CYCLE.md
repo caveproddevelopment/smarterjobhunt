@@ -1,23 +1,47 @@
 # Daily scrape cycle
 
-One company type a day, scraped, cleaned and backfilled automatically, then
-held until an admin approves it. Nothing changes on the live site until an
-admin approves the batch.
+Two company types a day (India days), each scraped, cleaned and backfilled
+automatically, then held until an admin approves it. The first type starts at
+09:30 IST. The second starts within about 10 minutes of the admin approving
+the first. Nothing changes on the live site until an admin approves a batch.
 
-## Daily rotation (IST)
+## Weekly plan (India days)
 
-| Day | Company type |
-|---|---|
-| Mon | fortune500 |
-| Tue | healthcare |
-| Wed | indianmajor |
-| Thu | creative_jobs |
-| Fri | funded |
-| Sat | midmarket |
-| Sun | midsize |
+| Day | First (09:30 IST) | Second (after first is approved) |
+|---|---|---|
+| Mon | healthcare | indianmajor |
+| Tue | funded | midmarket |
+| Wed | fortune500 | creative_jobs |
+| Thu | healthcare | indianmajor |
+| Fri | funded | midmarket |
+| Sat | fortune500 | creative_jobs |
+| Sun | no scraping | |
 
-To change the order, set the `DAILY_ROTATION` variable on the Scraping-Agent
-service: seven comma-separated types, Monday first.
+Change it with variables on the Scraping-Agent service:
+
+- `DAILY_PLAN`: the weekly plan, e.g.
+  `mon=healthcare+indianmajor;tue=funded+midmarket;...;sun=`. A day left out
+  or left empty means no scraping that day.
+- `DAILY_PLAN_DATES`: one-off dates that replace the weekly plan, e.g.
+  `2026-12-04=fortune500+creative_jobs`.
+- `FIRST_RUN_AT`: earliest start of a day's first type, in IST (default `09:30`).
+
+`midsize` is the same companies as `midmarket`.
+
+## How the runs are started
+
+Railway runs `python run_daily_cycle.py` every 10 minutes. Each wake-up
+exits within seconds unless there is something to start:
+
+- **Busy:** a run is in progress, or a batch is in `jobs_staging` (waiting
+  for approval, or leftovers). Nothing starts.
+- **First type of the day:** starts once it is past `FIRST_RUN_AT`.
+- **Second type:** starts once the first was approved, discarded or failed.
+- **Late approval:** if the first type was approved after midnight, yesterday's
+  second type runs first. Today's first then waits for 09:30.
+
+A failed run is not retried automatically. To run a type by hand, use
+`python run_daily_cycle.py --company-type X`.
 
 ## What a run does (`run_daily_cycle.py`)
 
@@ -29,14 +53,14 @@ service: seven comma-separated types, Monday first.
 6. **Backfill 2:** retry the failures slowly (1 request per site, up to 120 minutes), then read PDF and Word job ads.
 7. **Finalize:** approve rows with a real description, reject the rest, and set the run to **awaiting_approval**.
 
-If the previous batch is still waiting for approval, or `jobs_staging` still
-has leftovers from a failed run, the day is **skipped** so batches never mix.
-Each run's progress is in the `pipeline_runs` table.
+Each run's progress is in the `pipeline_runs` table: its plan date and slot,
+step, stats and result.
 
 ## Railway setup (once)
 
 - **Start command:** `python run_daily_cycle.py`
-- **Cron schedule:** `0 20 * * *`, which is 01:30 IST every day.
+- **Cron schedule:** `*/10 * * * *`, every 10 minutes. The script decides
+  whether to start anything.
 
 ## Admin panel API
 
