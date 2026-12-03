@@ -111,7 +111,7 @@ def test_full_cycle_stops_at_awaiting_approval(db, monkeypatch):
     assert cur.fetchone()[0] == 1
 
 
-def test_next_day_skips_while_waiting_for_approval(db, monkeypatch):
+def test_nothing_starts_while_a_batch_waits_for_approval(db, monkeypatch):
     url, conn = db
     cur = conn.cursor()
     cur.execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
@@ -122,9 +122,8 @@ def test_next_day_skips_while_waiting_for_approval(db, monkeypatch):
     calls.clear()
     D.main(["--company-type", "funded", "--database-url", url])
     assert calls == []
-    cur.execute("SELECT status, note FROM pipeline_runs ORDER BY id DESC LIMIT 1")
-    status, note = cur.fetchone()
-    assert status == "skipped" and "waiting for approval" in note
+    cur.execute("SELECT count(*) FROM pipeline_runs")
+    assert cur.fetchone()[0] == 1        # no 'skipped' rows piling up every 10 minutes
 
 
 def test_empty_first_scrape_marks_run_failed(db, monkeypatch):
@@ -139,9 +138,129 @@ def test_empty_first_scrape_marks_run_failed(db, monkeypatch):
     assert cur.fetchone()[0] == "failed"
 
 
-def test_rotation_follows_ist_weekday(monkeypatch):
-    monkeypatch.delenv("DAILY_ROTATION", raising=False)
-    assert D.pick_type("healthcare") == "healthcare"
-    assert D.pick_type(None) in D.DEFAULT_ROTATION
-    monkeypatch.setenv("DAILY_ROTATION", ",".join(["funded"] * 7))
-    assert D.pick_type(None) == "funded"
+# ---------------------------------------------------------------- two types a day
+
+import datetime as dt
+
+UTC = dt.timezone.utc
+THU = dt.date(2026, 12, 3)                 # a Thursday
+
+
+def at_ist(day, hh, mm=0):
+    """UTC datetime for an India wall-clock time."""
+    return dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=D.IST).astimezone(UTC)
+
+
+@pytest.fixture
+def planned(db, monkeypatch):
+    """Two companies per type; the fake scraper stages one new job per company each scrape 1."""
+    url, conn = db
+    cur = conn.cursor()
+    for t in ("healthcare", "indianmajor", "funded", "midmarket"):
+        cur.execute("INSERT INTO companies (name, company_type) VALUES (%s, %s)", (f"{t}-co", t))
+    conn.commit()
+    monkeypatch.setenv("DAILY_PLAN", "thu=healthcare+indianmajor;fri=funded+midmarket;sun=")
+    monkeypatch.delenv("DAILY_PLAN_DATES", raising=False)
+    monkeypatch.delenv("FIRST_RUN_AT", raising=False)
+    calls = []
+
+    def call(cmd, cwd=None):
+        calls.append(cmd[1:])
+        c = conn.cursor()
+        if cmd[1] == "run_ingestion_db_async.py" and "--companies-file" not in cmd:
+            t = cmd[cmd.index("--company-type") + 1]
+            c.execute("INSERT INTO jobs_staging (company_id, title, source_url, batch_id) "
+                      "SELECT id, 'Engineer', name || '/job', %s FROM companies WHERE company_type = %s",
+                      (str(uuid.uuid4()), t))
+        else:
+            c.execute("UPDATE jobs_staging SET raw_text = 'A real description ' || repeat('text ', 30) "
+                      "WHERE raw_text IS NULL")
+        conn.commit()
+        return 0
+    monkeypatch.setattr(D.subprocess, "call", call)
+
+    def tick(when):
+        calls.clear()
+        D.main(["--database-url", url], now=when)
+        return [c[c.index("--company-type") + 1] for c in calls
+                if c[0] == "run_ingestion_db_async.py" and "--companies-file" not in c]
+
+    def approve():
+        c = conn.cursor()
+        c.execute("DELETE FROM jobs_staging")
+        c.execute("UPDATE pipeline_runs SET status = 'promoted' WHERE status = 'awaiting_approval'")
+        conn.commit()
+
+    return conn, tick, approve
+
+
+def test_first_type_waits_for_0930_ist(planned):
+    conn, tick, approve = planned
+    assert tick(at_ist(THU, 9, 20)) == []
+    assert tick(at_ist(THU, 9, 30)) == ["healthcare"]
+
+
+def test_second_type_starts_after_first_is_approved(planned):
+    conn, tick, approve = planned
+    assert tick(at_ist(THU, 9, 30)) == ["healthcare"]
+    assert tick(at_ist(THU, 11, 0)) == []          # waiting for approval
+    approve()
+    assert tick(at_ist(THU, 13, 10)) == ["indianmajor"]
+    approve()
+    assert tick(at_ist(THU, 18, 0)) == []          # both done for today
+    cur = conn.cursor()
+    cur.execute("SELECT company_type, plan_date, plan_slot FROM pipeline_runs ORDER BY id")
+    assert cur.fetchall() == [("healthcare", THU, 1), ("indianmajor", THU, 2)]
+
+
+def test_discarded_first_still_starts_second(planned):
+    conn, tick, approve = planned
+    tick(at_ist(THU, 9, 30))
+    c = conn.cursor()
+    c.execute("DELETE FROM jobs_staging")
+    c.execute("UPDATE pipeline_runs SET status = 'discarded'")
+    conn.commit()
+    assert tick(at_ist(THU, 10, 0)) == ["indianmajor"]
+
+
+def test_late_approval_runs_yesterdays_second_before_todays_first(planned):
+    conn, tick, approve = planned
+    fri = THU + dt.timedelta(days=1)
+    tick(at_ist(THU, 9, 30))                        # healthcare, approved only after midnight
+    approve()
+    assert tick(at_ist(fri, 0, 20)) == ["indianmajor"]   # Thursday's second type
+    approve()
+    assert tick(at_ist(fri, 0, 40)) == []           # Friday's first waits for 09:30
+    assert tick(at_ist(fri, 9, 30)) == ["funded"]
+
+
+def test_no_scraping_on_a_day_without_a_plan(planned):
+    conn, tick, approve = planned
+    sun = THU + dt.timedelta(days=3)
+    assert tick(at_ist(sun, 10, 0)) == []
+
+
+def test_one_off_date_replaces_weekly_plan(planned, monkeypatch):
+    conn, tick, approve = planned
+    monkeypatch.setenv("DAILY_PLAN_DATES", f"{THU.isoformat()}=funded+midmarket")
+    assert tick(at_ist(THU, 9, 30)) == ["funded"]
+
+
+def test_run_from_before_plan_tracking_counts_for_its_slot(planned):
+    """Today's first type already ran under the old code (no plan_date): don't rerun it."""
+    conn, tick, approve = planned
+    c = conn.cursor()
+    c.execute("CREATE TABLE IF NOT EXISTS pipeline_runs (id SERIAL PRIMARY KEY, company_type TEXT NOT NULL, "
+              "status TEXT NOT NULL, step TEXT, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+              "finished_at TIMESTAMPTZ, stats JSONB NOT NULL DEFAULT '{}'::jsonb, note TEXT, "
+              "approved_at TIMESTAMPTZ, approved_by TEXT, result JSONB)")
+    c.execute("INSERT INTO pipeline_runs (company_type, status, started_at) VALUES ('healthcare', 'promoted', %s)",
+              (at_ist(THU, 9, 30),))
+    conn.commit()
+    assert tick(at_ist(THU, 12, 0)) == ["indianmajor"]
+
+
+def test_parse_plan():
+    assert D.parse_plan("mon=a+b; TUE = c ;sun=") == {"mon": ["a", "b"], "tue": ["c"], "sun": []}
+    weekly = D.parse_plan(D.DEFAULT_PLAN)
+    assert [len(weekly[d]) for d in D.DAYS] == [2, 2, 2, 2, 2, 2, 0]
