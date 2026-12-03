@@ -30,8 +30,11 @@ Change it with variables on the Scraping-Agent service:
 
 ## How the runs are started
 
-Railway runs `python run_daily_cycle.py` every 10 minutes. Each wake-up
-exits within seconds unless there is something to start:
+The Scraping-Agent runs as an always-on worker, `python run_daily_cycle.py --loop`,
+with **no cron schedule**. A cron schedule must not be used: Railway starts a
+new container on every cron tick and stops the old one, which cuts long scrapes
+off. Every 10 minutes (`LOOP_SECONDS`, default 600) the worker checks whether
+there is something to start, and a run it starts goes on to the end:
 
 - **Busy:** a run is in progress, or a batch is in `jobs_staging` (waiting
   for approval, or leftovers). Nothing starts.
@@ -41,7 +44,13 @@ exits within seconds unless there is something to start:
   second type runs first. Today's first then waits for 09:30.
 
 A failed run is not retried automatically. To run a type by hand, use
-`python run_daily_cycle.py --company-type X`.
+`python run_daily_cycle.py --company-type X` (a single check, no loop).
+
+**Restarts:** if the worker is restarted mid-run (a deploy, a crash or a
+Railway restart), it marks that run **interrupted** when it starts again,
+clears its partial rows from `jobs_staging`, and runs the same slot again from
+the start. A slot interrupted twice is given up, so it can't loop forever.
+Avoid deploying the Scraping-Agent while a scrape is running.
 
 ## What a run does (`run_daily_cycle.py`)
 
@@ -58,9 +67,10 @@ step, stats and result.
 
 ## Railway setup (once)
 
-- **Start command:** `python run_daily_cycle.py`
-- **Cron schedule:** `*/10 * * * *`, every 10 minutes. The script decides
-  whether to start anything.
+- **Start command:** `python run_daily_cycle.py --loop`
+- **Cron schedule:** none.
+- **Restart policy:** Always (or On failure), so Railway brings the worker back
+  if it stops.
 
 ## Admin panel API
 

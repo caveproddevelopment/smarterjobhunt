@@ -1,10 +1,17 @@
 """Daily scrape cycle: two company types a day, each stopped before promotion.
 
-Railway cron runs this every 10 minutes:
+Railway runs this as an always-on worker (no cron schedule):
 
-    python run_daily_cycle.py
+    python run_daily_cycle.py --loop
 
-Each wake-up decides in seconds whether there is anything to do:
+It checks every 10 minutes (LOOP_SECONDS) whether there is anything to do, runs
+it to the end, then goes back to checking. A cron schedule must not be used:
+Railway starts a new container on every cron tick and stops the old one, which
+cut long scrapes off. When the worker starts it marks any run left 'running'
+(the worker was restarted or redeployed mid-run) as 'interrupted', clears its
+partial rows from jobs_staging, and runs that slot again -- at most twice.
+
+Each check decides whether there is anything to do:
 
   * a run is in progress, or a batch is in jobs_staging (waiting for approval,
     or leftovers to discard)                          -> exit, nothing to do
@@ -17,6 +24,8 @@ Each wake-up decides in seconds whether there is anything to do:
 
 So the second type of the day starts within ~10 minutes of the admin clicking
 "Approve all & promote" on the first.
+
+Without --loop it does a single check and exits (handy for a manual run).
 
 Each run (recorded in pipeline_runs, so the admin panel can show where it is):
 
@@ -46,6 +55,7 @@ The plan (days are India days):
   FIRST_RUN_AT      earliest start of a day's first type, IST (default 09:30)
 
 Options:
+    --loop               keep running: check every LOOP_SECONDS (default 600)
     --company-type X     run this type now, ignoring the plan (manual run)
     --max-workers N      concurrent companies in scrape 1 (default 10)
     --backfill-minutes   time cap for backfill 1 (default 240)
@@ -76,6 +86,7 @@ DEFAULT_PLAN = ("mon=healthcare+indianmajor;tue=funded+midmarket;wed=fortune500+
 # A slot counts as used once its run reaches any of these (a failed run is not retried
 # automatically; run it by hand with --company-type if needed).
 DONE_STATUSES = ("running", "awaiting_approval", "promoted", "discarded", "failed")
+MAX_INTERRUPTS = 2
 
 # Short text matching this is a placeholder, not a description. Same pattern
 # as JUNK_DESCRIPTION_SQL in backend/routes/staging.py and
@@ -359,7 +370,8 @@ def plan_for(day, weekly, dates):
 
 def slot_status(cur, day, slot, ctype):
     """Status of the run that used this slot, or None. Runs from before plan tracking (no
-    plan_date) count when they were of the same type and started that India day."""
+    plan_date) count when they were of the same type and started that India day. A slot
+    interrupted MAX_INTERRUPTS times counts as 'failed' so it isn't retried forever."""
     cur.execute(
         """SELECT status FROM pipeline_runs
            WHERE status = ANY(%s)
@@ -369,7 +381,31 @@ def slot_status(cur, day, slot, ctype):
            ORDER BY id DESC LIMIT 1""",
         (list(DONE_STATUSES), day, slot, ctype, day))
     row = cur.fetchone()
-    return row[0] if row else None
+    if row:
+        return row[0]
+    cur.execute("""SELECT count(*) FROM pipeline_runs
+                   WHERE status = 'interrupted' AND plan_date = %s AND plan_slot = %s""",
+                (day, slot))
+    return "failed" if cur.fetchone()[0] >= MAX_INTERRUPTS else None
+
+
+def recover_interrupted(conn):
+    """Worker start-up: a run still 'running' was cut off (only one worker runs, so
+    nothing else can be running it). Mark it interrupted and clear its partial batch,
+    so its slot runs again from the start."""
+    cur = conn.cursor()
+    cur.execute("""UPDATE pipeline_runs
+                   SET status = 'interrupted', finished_at = now(),
+                       note = 'stopped before finishing (the scraper was restarted); will run again'
+                   WHERE status = 'running' RETURNING id, company_type""")
+    runs = cur.fetchall()
+    if runs:
+        cur.execute("DELETE FROM jobs_staging")
+        cleared = cur.rowcount
+        log(f"recovered interrupted run(s) {', '.join(f'#{i} ({t})' for i, t in runs)}; "
+            f"cleared {cleared} partial staging rows")
+    conn.commit()
+    return runs
 
 
 def busy_reason(cur):
@@ -420,43 +456,74 @@ def next_slot(cur, now_ist, weekly, dates, first_run_at):
     return None
 
 
+def tick(args, now=None):
+    """One check: start whatever is due (and run it to the end), or do nothing."""
+    conn = psycopg2.connect(args.database_url)
+    try:
+        cur = conn.cursor()
+        cur.execute(RUNS_DDL)
+        conn.commit()
+
+        reason = busy_reason(cur)
+        if reason:
+            log(f"nothing to start: {reason}")
+            return
+
+        if args.company_type:                   # manual run: ignore the plan
+            Cycle(conn, args.company_type, args).run()
+            return
+
+        weekly = parse_plan(os.environ.get("DAILY_PLAN") or DEFAULT_PLAN)
+        dates = parse_plan(os.environ.get("DAILY_PLAN_DATES", ""))
+        hh, _, mm = (os.environ.get("FIRST_RUN_AT") or "09:30").partition(":")
+        first_run_at = datetime.time(int(hh), int(mm or 0))
+        now_ist = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(IST)
+
+        pick = next_slot(cur, now_ist, weekly, dates, first_run_at)
+        if not pick:
+            log(f"nothing to start at {now_ist:%a %Y-%m-%d %H:%M} IST "
+                f"(today's plan: {' + '.join(plan_for(now_ist.date(), weekly, dates)) or 'no scraping'})")
+            return
+        day, slot, ctype = pick
+        Cycle(conn, ctype, args, plan_date=day, plan_slot=slot).run()
+    finally:
+        conn.close()
+
+
 def main(argv=None, now=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--loop", action="store_true")
     p.add_argument("--company-type", default=None)
     p.add_argument("--max-workers", type=int, default=10)
     p.add_argument("--backfill-minutes", type=float, default=240)
     p.add_argument("--backfill2-minutes", type=float, default=120)
     p.add_argument("--database-url", default=os.environ.get("DATABASE_URL"))
+    p.add_argument("--max-ticks", type=int, default=0, help=argparse.SUPPRESS)  # tests
     args = p.parse_args(argv)
 
+    if not args.loop:
+        tick(args, now)
+        return 0
+
+    every = float(os.environ.get("LOOP_SECONDS") or 600)
     conn = psycopg2.connect(args.database_url)
-    cur = conn.cursor()
-    cur.execute(RUNS_DDL)
-    conn.commit()
-
-    reason = busy_reason(cur)
-    if reason:
-        log(f"nothing to start: {reason}")
-        return 0
-
-    if args.company_type:                       # manual run: ignore the plan
-        Cycle(conn, args.company_type, args).run()
-        return 0
-
-    weekly = parse_plan(os.environ.get("DAILY_PLAN") or DEFAULT_PLAN)
-    dates = parse_plan(os.environ.get("DAILY_PLAN_DATES", ""))
-    hh, _, mm = (os.environ.get("FIRST_RUN_AT") or "09:30").partition(":")
-    first_run_at = datetime.time(int(hh), int(mm or 0))
-    now_ist = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(IST)
-
-    pick = next_slot(cur, now_ist, weekly, dates, first_run_at)
-    if not pick:
-        log(f"nothing to start at {now_ist:%a %Y-%m-%d %H:%M} IST "
-            f"(today's plan: {' + '.join(plan_for(now_ist.date(), weekly, dates)) or 'no scraping'})")
-        return 0
-    day, slot, ctype = pick
-    Cycle(conn, ctype, args, plan_date=day, plan_slot=slot).run()
-    return 0
+    try:
+        conn.cursor().execute(RUNS_DDL)
+        conn.commit()
+        recover_interrupted(conn)
+    finally:
+        conn.close()
+    log(f"worker started: checking every {every:g}s")
+    ticks = 0
+    while True:
+        try:
+            tick(args, now)
+        except Exception as e:          # a failed run is recorded in pipeline_runs; keep going
+            log(f"check failed: {type(e).__name__}: {e}")
+        ticks += 1
+        if args.max_ticks and ticks >= args.max_ticks:
+            return 0
+        time.sleep(every)
 
 
 if __name__ == "__main__":

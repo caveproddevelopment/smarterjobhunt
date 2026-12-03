@@ -264,3 +264,59 @@ def test_parse_plan():
     assert D.parse_plan("mon=a+b; TUE = c ;sun=") == {"mon": ["a", "b"], "tue": ["c"], "sun": []}
     weekly = D.parse_plan(D.DEFAULT_PLAN)
     assert [len(weekly[d]) for d in D.DAYS] == [2, 2, 2, 2, 2, 2, 0]
+
+
+# ---------------------------------------------------------------- always-on worker
+
+def _cut_off(conn):
+    """Simulate the worker being restarted mid-run: the run row stays 'running'."""
+    c = conn.cursor()
+    c.execute("UPDATE pipeline_runs SET status = 'running', step = 'scrape_1' WHERE status = 'awaiting_approval'")
+    conn.commit()
+
+
+def test_worker_restart_reruns_the_interrupted_slot(planned, monkeypatch):
+    conn, tick, approve = planned
+    tick(at_ist(THU, 9, 30))                     # healthcare starts...
+    _cut_off(conn)                               # ...and the worker is restarted mid-run
+    assert tick(at_ist(THU, 9, 50)) == []        # a stale 'running' row blocks plain checks
+    url = conn.dsn
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
+    D.main(["--loop", "--max-ticks", "1", "--database-url", url], now=at_ist(THU, 10, 0))
+    c = conn.cursor()
+    c.execute("SELECT company_type, status, plan_slot FROM pipeline_runs ORDER BY id")
+    rows = c.fetchall()
+    assert rows[0][:2] == ("healthcare", "interrupted")
+    assert rows[1] == ("healthcare", "awaiting_approval", 1)   # same slot ran again from the start
+    c.execute("SELECT count(*) FROM jobs_staging")
+    assert c.fetchone()[0] == 1                  # only the new run's rows, partial ones cleared
+
+
+def test_slot_interrupted_twice_is_given_up(planned, monkeypatch):
+    conn, tick, approve = planned
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
+    url = conn.dsn
+    tick(at_ist(THU, 9, 30))
+    for minute in (40, 50):
+        _cut_off(conn)
+        D.main(["--loop", "--max-ticks", "1", "--database-url", url], now=at_ist(THU, 9, minute))
+    c = conn.cursor()
+    c.execute("SELECT status FROM pipeline_runs ORDER BY id")
+    statuses = [r[0] for r in c.fetchall()]
+    # two interruptions -> healthcare counts as failed, so the second type started instead
+    assert statuses[:2] == ["interrupted", "interrupted"]
+    c.execute("SELECT company_type FROM pipeline_runs ORDER BY id DESC LIMIT 1")
+    assert c.fetchone()[0] == "indianmajor"
+
+
+def test_worker_keeps_checking_after_a_failed_run(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, [], {}))   # scrape stages nothing
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
+    monkeypatch.setenv("DAILY_PLAN", "thu=funded")
+    assert D.main(["--loop", "--max-ticks", "2", "--database-url", url], now=at_ist(THU, 10, 0)) == 0
+    c = conn.cursor()
+    c.execute("SELECT status FROM pipeline_runs")
+    assert [r[0] for r in c.fetchall()] == ["failed"]    # failed once, not retried in a loop
