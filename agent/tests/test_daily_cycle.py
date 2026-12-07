@@ -33,6 +33,14 @@ CREATE TABLE description_fetch_failures (company_id INTEGER, source_url TEXT, la
 """
 
 
+@pytest.fixture(autouse=True)
+def no_backend(monkeypatch):
+    """Tests never reach a real backend; auto-promotion stays off unless a test sets a key."""
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.delenv("AUTO_PROMOTE", raising=False)
+    monkeypatch.delenv("BACKEND_URL", raising=False)
+
+
 @pytest.fixture
 def db():
     schema = "t_" + uuid.uuid4().hex[:10]
@@ -320,3 +328,112 @@ def test_worker_keeps_checking_after_a_failed_run(db, monkeypatch):
     c = conn.cursor()
     c.execute("SELECT status FROM pipeline_runs")
     assert [r[0] for r in c.fetchall()] == ["failed"]    # failed once, not retried in a loop
+
+
+# ---- auto-promotion ----------------------------------------------------------
+
+class FakeBackend:
+    """Stands in for the backend's admin staging API: approve-all marks the run
+    promoted and empties staging, as the real endpoint does."""
+    def __init__(self, conn, fail=0):
+        self.conn, self.fail, self.calls = conn, fail, []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append((url.rsplit("/", 1)[-1], json, headers))
+        if self.fail:
+            self.fail -= 1
+            raise D.requests.ConnectionError("backend down")
+        cur = self.conn.cursor()
+        status = "promoted" if url.endswith("/approve-all") else "discarded"
+        cur.execute("UPDATE pipeline_runs SET status=%s WHERE id=%s", (status, json["run_id"]))
+        cur.execute("DELETE FROM jobs_staging")
+        self.conn.commit()
+        return FakeResponse()
+
+
+class FakeResponse:
+    status_code = 200
+
+    def json(self):
+        return {"promoted": 3, "reactivated": 0, "deactivated": 0}
+
+
+def run_statuses(conn):
+    c = conn.cursor()
+    c.execute("SELECT status FROM pipeline_runs WHERE status <> 'skipped' ORDER BY id")
+    rows = [r[0] for r in c.fetchall()]
+    conn.commit()           # don't sit in a transaction: the worker's DDL would wait on it
+    return rows
+
+
+def test_finished_run_is_promoted_automatically(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    backend = FakeBackend(conn)
+    monkeypatch.setattr(D.requests, "post", backend.post)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, [], {1: [("A", "a/1", None)]}))
+    D.main(["--company-type", "funded", "--database-url", url])
+    assert [c[0] for c in backend.calls] == ["approve-all"]
+    assert backend.calls[0][1]["approved_by"] == "auto"
+    assert backend.calls[0][2] == {"X-Admin-Key": "k"}
+    assert run_statuses(conn) == ["promoted"]
+
+
+def test_second_type_follows_without_waiting_for_anyone(planned, monkeypatch):
+    conn, tick, _ = planned
+    backend = FakeBackend(conn)
+    monkeypatch.setattr(D.requests, "post", backend.post)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    assert tick(at_ist(THU, 9, 30)) == ["healthcare"]
+    assert tick(at_ist(THU, 9, 40)) == ["indianmajor"]     # no one clicked anything
+    assert tick(at_ist(THU, 9, 50)) == []                   # both done for today
+    assert run_statuses(conn) == ["promoted", "promoted"]
+
+
+def test_promotion_retried_when_backend_was_down(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    backend = FakeBackend(conn, fail=1)
+    monkeypatch.setattr(D.requests, "post", backend.post)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    calls = []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {1: [("A", "a/1", None)]}))
+    D.main(["--company-type", "funded", "--database-url", url])
+    assert run_statuses(conn) == ["awaiting_approval"]
+    calls.clear()
+    D.main(["--company-type", "funded", "--database-url", url])   # next check
+    assert run_statuses(conn)[0] == "promoted"
+
+
+def test_auto_promote_off_waits_for_admin(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    backend = FakeBackend(conn)
+    monkeypatch.setattr(D.requests, "post", backend.post)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setenv("AUTO_PROMOTE", "0")
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, [], {1: [("A", "a/1", None)]}))
+    D.main(["--company-type", "funded", "--database-url", url])
+    assert backend.calls == []
+    assert run_statuses(conn) == ["awaiting_approval"]
+
+
+def test_failed_run_leftovers_are_discarded(db, monkeypatch):
+    url, conn = db
+    cur = conn.cursor()
+    cur.execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    backend = FakeBackend(conn)
+    monkeypatch.setattr(D.requests, "post", backend.post)
+    monkeypatch.setenv("ADMIN_API_KEY", "k")
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, [], {1: [("A", "a/1", None)]}))
+    monkeypatch.setattr(D.Cycle, "cleanup", lambda self: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        D.main(["--company-type", "funded", "--database-url", url])
+    assert [c[0] for c in backend.calls] == ["discard"]
+    cur.execute("SELECT count(*) FROM jobs_staging")
+    assert cur.fetchone()[0] == 0

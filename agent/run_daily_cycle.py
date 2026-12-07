@@ -1,4 +1,4 @@
-"""Daily scrape cycle: two company types a day, each stopped before promotion.
+"""Daily scrape cycle: two company types a day, each promoted automatically when done.
 
 Railway runs this as an always-on worker (no cron schedule):
 
@@ -22,8 +22,8 @@ Each check decides whether there is anything to do:
     never ran                                         -> run that first
   * otherwise                                         -> exit, nothing to do
 
-So the second type of the day starts within ~10 minutes of the admin clicking
-"Approve all & promote" on the first.
+With auto-promotion on (the default) a finished batch is promoted straight away,
+so the second type of the day starts within ~10 minutes of the first finishing.
 
 Without --loop it does a single check and exits (handy for a manual run).
 
@@ -41,10 +41,22 @@ Each run (recorded in pipeline_runs, so the admin panel can show where it is):
   7. finalize   approve rows with a real description, reject the rest, and
                 set the run to 'awaiting_approval'
 
-Nothing changes on the live site until an admin clicks "Approve all &
-promote" (POST /api/admin/staging/approve-all), which reactivates returning
-jobs, deactivates jobs that are gone, promotes the new jobs and empties
-jobs_staging.
+Then the batch is promoted: the worker calls the backend's
+POST /api/admin/staging/approve-all -- the same step as the admin panel's
+"Approve all & promote" button -- which reactivates returning jobs,
+deactivates jobs that are gone (protected companies skipped), promotes the
+new jobs and empties jobs_staging. If that call fails (backend down, slow),
+the run stays 'awaiting_approval' and the worker tries again on its next
+check; the admin button still works too. A failed run's leftover rows in
+jobs_staging are discarded the same way, so the next type can start.
+
+Auto-promotion:
+  AUTO_PROMOTE      1 (default) to promote automatically; 0 to go back to
+                    waiting for the admin panel's button
+  ADMIN_API_KEY     the backend's admin key (in Railway, set it to the
+                    reference ${{smarterjobhuntbackend.ADMIN_API_KEY}}).
+                    Without it, batches wait for the admin panel as before.
+  BACKEND_URL       default https://smarterjobhunt-production.up.railway.app
 
 The plan (days are India days):
   DAILY_PLAN        weekly plan, e.g.
@@ -74,6 +86,7 @@ from collections import Counter
 
 import psycopg2
 import psycopg2.extras
+import requests
 
 from agent.company_source import company_type_db_values
 
@@ -118,8 +131,75 @@ ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS plan_slot INTEGER;
 """
 
 
+DEFAULT_BACKEND_URL = "https://smarterjobhunt-production.up.railway.app"
+PROMOTE_TIMEOUT = 900      # seconds; a big batch takes a few minutes to promote
+
+
 def log(msg):
     print(f"[daily] {msg}", flush=True)
+
+
+def auto_promote_on():
+    return (os.environ.get("AUTO_PROMOTE") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def backend_post(path, body):
+    """POST to the backend's admin staging API. Returns (status_code, json or text),
+    or (None, reason) when it could not be called."""
+    key = os.environ.get("ADMIN_API_KEY")
+    if not key:
+        return None, "ADMIN_API_KEY is not set on this service"
+    base = (os.environ.get("BACKEND_URL") or DEFAULT_BACKEND_URL).rstrip("/")
+    try:
+        r = requests.post(f"{base}/api/admin/staging{path}", json=body,
+                          headers={"X-Admin-Key": key}, timeout=PROMOTE_TIMEOUT)
+    except requests.RequestException as e:
+        return None, f"{type(e).__name__}: {e}"
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, r.text[:300]
+
+
+def settle_latest(conn):
+    """Auto-promotion: promote the latest batch if it is waiting for approval, or
+    discard the leftovers of a failed run, so the next type can start."""
+    if not auto_promote_on():
+        return
+    try:
+        _settle_latest(conn)
+    except Exception as e:      # never let this hide a run's own error, or stop the worker
+        conn.rollback()
+        log(f"auto-promote check failed: {type(e).__name__}: {e}")
+
+
+def _settle_latest(conn):
+    cur = conn.cursor()
+    cur.execute("""SELECT id, company_type, status FROM pipeline_runs
+                   WHERE status <> 'skipped' ORDER BY id DESC LIMIT 1""")
+    row = cur.fetchone()
+    conn.commit()
+    if not row:
+        return
+    run_id, ctype, status = row
+    if status == "awaiting_approval":
+        code, data = backend_post("/approve-all", {"run_id": run_id, "approved_by": "auto"})
+        if code == 200:
+            log(f"run #{run_id} ({ctype}) promoted automatically: {data.get('promoted')} new, "
+                f"{data.get('reactivated')} reactivated, {data.get('deactivated')} deactivated")
+        else:
+            log(f"auto-promote of run #{run_id} ({ctype}) did not go through "
+                f"({code or 'not sent'}: {data}); will try again on the next check")
+    elif status == "failed":
+        cur.execute("SELECT count(*) FROM jobs_staging")
+        staged = cur.fetchone()[0]
+        conn.commit()
+        if staged:
+            code, data = backend_post("/discard", {"run_id": run_id})
+            if code == 200:
+                log(f"failed run #{run_id} ({ctype}): discarded its {staged} leftover staging rows")
+            else:
+                log(f"could not discard failed run #{run_id}'s leftovers ({code or 'not sent'}: {data})")
 
 
 class Cycle:
@@ -340,8 +420,7 @@ class Cycle:
             self.save(step="finalize")
             self.finalize()
             self.save(step="awaiting_approval", status="awaiting_approval", finished=True)
-            log(f"run #{self.run_id} done: {self.stats['final']['ready_to_promote']} jobs ready, "
-                "waiting for approval in the admin panel")
+            log(f"run #{self.run_id} done: {self.stats['final']['ready_to_promote']} jobs ready to promote")
         except Exception as e:
             self.conn.rollback()
             self.stats["error"] = "".join(traceback.format_exception_only(type(e), e)).strip()
@@ -464,13 +543,17 @@ def tick(args, now=None):
         cur.execute(RUNS_DDL)
         conn.commit()
 
+        settle_latest(conn)                     # a batch left waiting (e.g. backend was down)
         reason = busy_reason(cur)
         if reason:
             log(f"nothing to start: {reason}")
             return
 
         if args.company_type:                   # manual run: ignore the plan
-            Cycle(conn, args.company_type, args).run()
+            try:
+                Cycle(conn, args.company_type, args).run()
+            finally:
+                settle_latest(conn)
             return
 
         weekly = parse_plan(os.environ.get("DAILY_PLAN") or DEFAULT_PLAN)
@@ -485,7 +568,10 @@ def tick(args, now=None):
                 f"(today's plan: {' + '.join(plan_for(now_ist.date(), weekly, dates)) or 'no scraping'})")
             return
         day, slot, ctype = pick
-        Cycle(conn, ctype, args, plan_date=day, plan_slot=slot).run()
+        try:
+            Cycle(conn, ctype, args, plan_date=day, plan_slot=slot).run()
+        finally:
+            settle_latest(conn)
     finally:
         conn.close()
 
