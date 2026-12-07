@@ -1,13 +1,12 @@
 # Daily scrape cycle
 
-Two company types a day (India days), each scraped, cleaned and backfilled
-automatically, then held until an admin approves it. The first type starts at
-09:30 IST. The second starts within about 10 minutes of the admin approving
-the first. Nothing changes on the live site until an admin approves a batch.
+Two company types a day (India days), each scraped, cleaned, backfilled and
+promoted to the live site automatically. The first type starts at 09:30 IST.
+The second starts within about 10 minutes of the first being promoted.
 
 ## Weekly plan (India days)
 
-| Day | First (09:30 IST) | Second (after first is approved) |
+| Day | First (09:30 IST) | Second (after first is promoted) |
 |---|---|---|
 | Mon | healthcare | indianmajor |
 | Tue | funded | midmarket |
@@ -37,7 +36,9 @@ off. Every 10 minutes (`LOOP_SECONDS`, default 600) the worker checks whether
 there is something to start, and a run it starts goes on to the end:
 
 - **Busy:** a run is in progress, or a batch is in `jobs_staging` (waiting
-  for approval, or leftovers). Nothing starts.
+  for approval, or leftovers). Nothing starts. With auto-promotion on, the
+  worker first tries to promote a waiting batch (or discard a failed run's
+  leftovers), so this only holds when the backend could not be reached.
 - **First type of the day:** starts once it is past `FIRST_RUN_AT`.
 - **Second type:** starts once the first was approved, discarded or failed.
 - **Late approval:** if the first type was approved after midnight, yesterday's
@@ -61,6 +62,16 @@ Avoid deploying the Scraping-Agent while a scrape is running.
 5. **Backfill 1:** fetch descriptions (up to 240 minutes).
 6. **Backfill 2:** retry the failures slowly (1 request per site, up to 120 minutes), then read PDF and Word job ads.
 7. **Finalize:** approve rows with a real description, reject the rest, and set the run to **awaiting_approval**.
+8. **Promote (automatic):** the worker calls the backend's `POST /api/admin/staging/approve-all`, the same step as the admin panel's **Approve all & promote** button: reactivate returning jobs, deactivate gone jobs (protected companies skipped), promote new jobs, empty `jobs_staging`. The run shows `approved_by = auto`. If the call fails (backend down or slow), the run stays **awaiting_approval** and the worker tries again on its next check; the admin button still works too. A failed run's leftover rows are discarded the same way, so the next type can start.
+
+## Auto-promotion settings (Scraping-Agent variables)
+
+- `ADMIN_API_KEY`: the backend's admin key. In Railway set it to the
+  reference `${{smarterjobhuntbackend.ADMIN_API_KEY}}`, so the key is not
+  copied by hand. Without it, batches wait for the admin panel's button.
+- `AUTO_PROMOTE`: `1` (default) promotes automatically; `0` goes back to
+  waiting for the admin panel's button.
+- `BACKEND_URL`: default `https://smarterjobhunt-production.up.railway.app`.
 
 Each run's progress is in the `pipeline_runs` table: its plan date and slot,
 step, stats and result.
@@ -71,6 +82,7 @@ step, stats and result.
 - **Cron schedule:** none.
 - **Restart policy:** Always (or On failure), so Railway brings the worker back
   if it stops.
+- **Variable:** `ADMIN_API_KEY` = `${{smarterjobhuntbackend.ADMIN_API_KEY}}` for auto-promotion.
 
 ## Admin panel API
 
