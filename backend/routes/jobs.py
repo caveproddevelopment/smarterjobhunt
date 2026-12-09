@@ -1,8 +1,13 @@
 import json
+import logging
 import re
+import threading
+import time
 from datetime import date
 
-from flask import Blueprint, g, jsonify, request
+import psycopg2
+import psycopg2.extras
+from flask import Blueprint, current_app, g, jsonify, request
 
 import geo
 from auth_utils import optional_auth
@@ -745,20 +750,59 @@ def variant_counts():
     return jsonify({"counts": counts})
 
 
-@bp.get("/stats")
-@optional_auth
-def site_stats():
-    """Site-wide totals for the landing page counters.
+# ---- cached site-wide totals ---------------------------------------------
+#
+# Counting active jobs reads the whole jobs table (870k+ rows, most of them
+# inactive history), which takes 10+ seconds when the table isn't in memory
+# -- and the backend has few workers, so one slow count held up every other
+# visitor. These totals only change when a scrape batch is promoted, so each
+# worker keeps them for TOTALS_TTL seconds. After that it still answers at
+# once with the last value and recounts in a background thread, so a visitor
+# only ever waits on the very first count after a deploy.
 
-    company_count is every company row the scraping agent tracks -- NOT
-    scoped to whether it currently has an active, displayable job (that
-    previously undercounted badly, e.g. ~27 instead of ~5,500+, since most
-    tracked companies don't have a matching job at any given moment).
+TOTALS_TTL = 600
+_totals = {}                  # name -> (monotonic time, value)
+_totals_refreshing = set()
+_totals_lock = threading.Lock()
+log = logging.getLogger(__name__)
 
-    job_count is every active job, including ones with no department or
-    location, so it matches what a visitor sees once they click through.
-    """
-    cur = get_cursor()
+
+def _cached_totals(name, compute):
+    now = time.monotonic()
+    hit = _totals.get(name)
+    if hit and now - hit[0] < TOTALS_TTL:
+        return hit[1]
+    if hit:
+        with _totals_lock:
+            start = name not in _totals_refreshing
+            _totals_refreshing.add(name)
+        if start:
+            dsn = current_app.config["DATABASE_URL"]
+            threading.Thread(target=_refresh_totals, args=(name, compute, dsn), daemon=True).start()
+        return hit[1]
+    value = compute(get_cursor())
+    _totals[name] = (time.monotonic(), value)
+    return value
+
+
+def _refresh_totals(name, compute, dsn):
+    """Recount on a connection of its own (the request pool is not shared
+    with threads)."""
+    try:
+        conn = psycopg2.connect(dsn)
+        try:
+            value = compute(conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor))
+            _totals[name] = (time.monotonic(), value)
+        finally:
+            conn.close()
+    except Exception:
+        log.exception("refreshing cached totals %r failed; keeping the old value", name)
+    finally:
+        with _totals_lock:
+            _totals_refreshing.discard(name)
+
+
+def _site_stats(cur):
     cur.execute(
         """
         SELECT
@@ -769,23 +813,29 @@ def site_stats():
         """
     )
     row = cur.fetchone()
-    return jsonify({
+    return {
         "company_count": row["company_count"],
         "job_count": row["job_count"],
-    })
+    }
 
 
-@bp.get("/jobs/company-type-counts")
+@bp.get("/stats")
 @optional_auth
-def company_type_counts():
-    """Total active jobs in each company database, e.g.
-    {"funded": 1025, "fortune500": 1500, "both": 2525}. Powers the counts
-    shown next to "Funded Startups" / "Fortune 500" / "Both" in the
-    sidebar. Not scoped to title, posted_days, or any other search filter --
-    just the total size of each database (every active job, including ones
-    with no department or location).
+def site_stats():
+    """Site-wide totals for the landing page counters (cached, see above).
+
+    company_count is every company row the scraping agent tracks -- NOT
+    scoped to whether it currently has an active, displayable job (that
+    previously undercounted badly, e.g. ~27 instead of ~5,500+, since most
+    tracked companies don't have a matching job at any given moment).
+
+    job_count is every active job, including ones with no department or
+    location, so it matches what a visitor sees once they click through.
     """
-    cur = get_cursor()
+    return jsonify(_cached_totals("site_stats", _site_stats))
+
+
+def _company_type_counts(cur):
     cur.execute(
         """
         SELECT t.company_type, count(*) AS job_count
@@ -813,8 +863,20 @@ def company_type_counts():
     cur.execute("SELECT count(*) AS n FROM jobs WHERE is_active = true AND company_id IS NOT NULL")
     counts["all"] = cur.fetchone()["n"]
     counts["both"] = counts["all"]
+    return {"counts": counts}
 
-    return jsonify({"counts": counts})
+
+@bp.get("/jobs/company-type-counts")
+@optional_auth
+def company_type_counts():
+    """Total active jobs in each company database (cached, see above), e.g.
+    {"funded": 1025, "fortune500": 1500, "both": 2525}. Powers the counts
+    shown next to "Funded Startups" / "Fortune 500" / "Both" in the
+    sidebar. Not scoped to title, posted_days, or any other search filter --
+    just the total size of each database (every active job, including ones
+    with no department or location).
+    """
+    return jsonify(_cached_totals("company_type_counts", _company_type_counts))
 
 
 @bp.get("/companies/<int:company_id>/jobs")
