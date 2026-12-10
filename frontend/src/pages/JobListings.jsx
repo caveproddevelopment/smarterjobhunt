@@ -29,6 +29,9 @@ import { COMPANY_TYPE_LABELS, DEFAULT_COMPANY_TYPE } from '../lib/companyTypes'
 import { DEFAULT_REMOTE_MODE, REMOTE_CHIP_LABELS, remoteModeOf } from '../lib/remote'
 import { REJECT_REASONS } from '../lib/rejectReasons'
 
+// Shown as one-click searches while no title has been searched yet.
+const POPULAR_SEARCHES = ['Software Engineer', 'Data Analyst', 'Product Manager', 'Registered Nurse', 'Sales', 'Graphic Designer']
+
 // Describes a saved-search row (or the page's current scoped view, in the
 // same shape) as a human name. Distinct per view_type since each one means
 // something different to look at later, not just "a title search".
@@ -548,9 +551,32 @@ export default function JobListings() {
     setAppliedFilters({ ...filters })
     setSelectedVariant(null)
     setSelectedCompany(null)
+    scrollToResultsOnPhone()
     // A picked Applied / Rejected / Neither stays on: the new title is
     // searched within it. "All" (or Return to Full List) leaves it.
     setShowVariants(false)
+  }
+
+  // On phones the Search Panel sits above the results and fills the screen,
+  // so after a search jump down to the results.
+  function scrollToResultsOnPhone() {
+    if (window.matchMedia?.('(max-width: 767px)').matches) {
+      setTimeout(() => listTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0)
+    }
+  }
+
+  // A popular-search button in the empty state: same as typing the title
+  // and pressing Update Search.
+  function searchForTitle(title) {
+    const next = { ...filters, title }
+    setTitleError(null)
+    setBadgeBrowse(false)
+    setFilters(next)
+    setAppliedFilters(next)
+    setSelectedVariant(null)
+    setSelectedCompany(null)
+    setShowVariants(false)
+    scrollToResultsOnPhone()
   }
 
   // "See them all" on a job card scopes the listing to every job at that
@@ -921,7 +947,7 @@ export default function JobListings() {
 
           <div ref={listTopRef} className="min-w-0 flex-1 scroll-mt-4 border border-line">
             <div className="relative border-b border-line py-4 text-center">
-              <div className="absolute right-4 top-4 flex flex-col items-end gap-1">
+              <div className="mb-2 flex flex-col items-end gap-1 px-4 md:absolute md:right-4 md:top-4 md:mb-0 md:px-0">
                 <button
                   type="button"
                   onClick={handleToggleBookmark}
@@ -950,8 +976,8 @@ export default function JobListings() {
               {!loading && !needsTitle && (
                 <p className="mt-1 text-xs text-ink-soft">
                   {totalCount > JOBS_PAGE_SIZE
-                    ? `Showing ${(page - 1) * JOBS_PAGE_SIZE + 1}–${Math.min(page * JOBS_PAGE_SIZE, totalCount)} of ${totalCount} jobs`
-                    : `${totalCount} Job${totalCount === 1 ? '' : 's'} in current search`}
+                    ? `Showing ${((page - 1) * JOBS_PAGE_SIZE + 1).toLocaleString()}–${Math.min(page * JOBS_PAGE_SIZE, totalCount).toLocaleString()} of ${totalCount.toLocaleString()} jobs`
+                    : `${totalCount.toLocaleString()} Job${totalCount === 1 ? '' : 's'} in current search`}
                 </p>
               )}
               {!needsTitle && (
@@ -1001,8 +1027,20 @@ export default function JobListings() {
                 reachable.
               </div>
             ) : needsTitle ? (
-              <div className="border border-dashed border-line m-5 p-10 text-center text-sm text-ink-soft">
-                Enter a job title in the Search Panel and click Update Search to see listings.
+              <div className="border border-dashed border-line m-5 p-8 text-center text-sm text-ink-soft">
+                <p>Enter a job title in the Search Panel and click Update Search, or try one of these:</p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {POPULAR_SEARCHES.map((title) => (
+                    <button
+                      key={title}
+                      type="button"
+                      onClick={() => searchForTitle(title)}
+                      className="rounded-full border border-line bg-white px-4 py-2 text-sm font-medium text-ink transition-colors hover:border-ink-soft"
+                    >
+                      {title}
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : !loading && jobs.length === 0 ? (
               <div className="border border-dashed border-line m-5 p-10 text-center text-sm text-ink-soft">
