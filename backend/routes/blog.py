@@ -305,6 +305,31 @@ def list_posts():
     })
 
 
+SITE_URL = "https://www.jobbeggar.com"
+
+
+@bp.get("/sitemap.xml")
+def sitemap():
+    """Every published post, for search engines. Listed in the website's
+    robots.txt, so new posts are found without a website deploy."""
+    from xml.sax.saxutils import escape
+
+    cur = get_cursor()
+    cur.execute("SELECT id, slug, GREATEST(updated_at, published_at) AS changed FROM blog_posts "
+                "WHERE status = 'published' ORDER BY published_at DESC")
+    urls = [(f"{SITE_URL}/blog/{r['id']}-{r['slug']}", r["changed"]) for r in cur.fetchall()]
+    body = ['<?xml version="1.0" encoding="UTF-8"?>',
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">']
+    for loc, changed in urls:
+        body.append(f"  <url><loc>{escape(loc)}</loc>"
+                    + (f"<lastmod>{changed.date().isoformat()}</lastmod>" if changed else "")
+                    + "</url>")
+    body.append("</urlset>")
+    resp = current_app.response_class("\n".join(body) + "\n", mimetype="application/xml")
+    resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
 @bp.get("/categories")
 def list_categories():
     """Categories that have published posts, most used first."""
