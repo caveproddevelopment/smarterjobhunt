@@ -1,4 +1,6 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://jobbeggar.com/sitemap.xml
+Sitemap: https://www.jobbeggar.com/sitemap.xml
+# Blog posts, generated from the database so new posts appear without a deploy
+Sitemap: https://smarterjobhunt-production.up.railway.app/api/blog/sitemap.xml
