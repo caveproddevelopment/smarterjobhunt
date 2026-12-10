@@ -4,7 +4,9 @@ import { useEffect } from 'react'
 // every page's Open Graph/Twitter tags resolve to real, absolute URLs (both
 // platforms ignore relative image/url paths).
 const SITE_NAME = 'JobBeggar'
-const SITE_URL = 'https://jobbeggar.com'
+// www is where the site lives (jobbeggar.com redirects there), so every
+// canonical and share URL points at www directly.
+const SITE_URL = 'https://www.jobbeggar.com'
 const DEFAULT_IMAGE = `${SITE_URL}/images/og-cover.png`
 
 // Finds an existing <meta> tag by attribute (name or property) and updates
