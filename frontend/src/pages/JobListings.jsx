@@ -1023,8 +1023,7 @@ export default function JobListings() {
 
             {error ? (
               <div className="border border-dashed border-line m-5 p-10 text-center text-sm text-ink-soft">
-                Couldn't load job listings ({error}). Check that the backend is running and
-                reachable.
+                Couldn't load job listings: {error}
               </div>
             ) : needsTitle ? (
               <div className="border border-dashed border-line m-5 p-8 text-center text-sm text-ink-soft">
