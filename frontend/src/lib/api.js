@@ -81,7 +81,15 @@ export async function fetchJobs(filters) {
     headers: authHeaders(),
   })
   if (!res.ok) {
-    const error = new Error(`Failed to load jobs (${res.status})`)
+    // The backend explains some failures (e.g. a search that ran too long).
+    let message = `Failed to load jobs (${res.status})`
+    try {
+      const body = await res.json()
+      if (body?.error) message = body.error
+    } catch {
+      // not JSON: keep the status message
+    }
+    const error = new Error(message)
     error.status = res.status
     throw error
   }
