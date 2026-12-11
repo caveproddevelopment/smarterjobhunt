@@ -421,6 +421,15 @@ def _top_tier_expr(effective_title_expr, effective_title_params, desc_score_expr
     return expr, [*effective_title_params, *desc_part_params]
 
 
+SEARCH_TIMEOUT_MS = 25000
+
+
+def _search_timed_out(cur):
+    cur.connection.rollback()
+    log.warning("job search hit the %d ms limit: %s", SEARCH_TIMEOUT_MS, request.query_string[:300])
+    return jsonify({"error": "This search took too long. Try a narrower search or an earlier page."}), 503
+
+
 @bp.get("/jobs")
 @optional_auth
 def list_jobs():
@@ -583,7 +592,13 @@ def list_jobs():
         LEFT JOIN user_job_status s ON s.job_id = j.id AND s.user_id = %s
         WHERE {where_clause}
     """
-    cur.execute(count_query, [g.user_id, *params])
+    # A search that runs this long is stuck, not slow: give the worker back
+    # (there are only a few) instead of holding it for gunicorn's 10 minutes.
+    cur.execute("SET LOCAL statement_timeout = %s", (f"{SEARCH_TIMEOUT_MS}ms",))
+    try:
+        cur.execute(count_query, [g.user_id, *params])
+    except psycopg2.errors.QueryCanceled:
+        return _search_timed_out(cur)
     total_count = cur.fetchone()["count"]
 
     # NOTE: the inner SELECT is wrapped in a derived table ("results") on
@@ -598,7 +613,18 @@ def list_jobs():
     # columns of "results", so the outer ORDER BY can reference them freely
     # inside CASE expressions. Purely a SQL-text restructure -- doesn't
     # change the params list or their order at all.
+    # other_jobs_at_company is counted in the outermost SELECT, i.e. only for
+    # the page of rows actually returned. Inside "results" it was counted for
+    # every row before the sort and OFFSET, so a deep page of a big search
+    # (page 399 of 7,975 jobs) ran ~8,000 per-company counts and never
+    # finished. The page is re-sorted by the same order outside, since a
+    # derived table's order isn't guaranteed to carry through.
     query = f"""
+        SELECT page.*, (
+            SELECT count(*) FROM jobs j2
+            WHERE j2.company_id = page.company_id AND j2.is_active AND j2.id != page.id
+        ) AS other_jobs_at_company
+        FROM (
         SELECT * FROM (
             SELECT
                 j.id,
@@ -612,10 +638,6 @@ def list_jobs():
                 c.name AS company,
                 c.website AS company_website,
                 c.company_type AS company_type,
-                (
-                    SELECT count(*) FROM jobs j2
-                    WHERE j2.company_id = c.id AND j2.is_active AND j2.id != j.id
-                ) AS other_jobs_at_company,
                 m.match_percent AS match,
                 {search_match_expr if search_match_expr is not None else 'NULL'} AS search_match_percent,
                 {top_tier_expr} AS is_perfect_match,
@@ -629,6 +651,8 @@ def list_jobs():
         ) AS results
         ORDER BY {order_by}
         LIMIT %s OFFSET %s
+        ) AS page
+        ORDER BY {order_by}
     """
     # Order must match the placeholders left-to-right in the text above:
     # search_match_percent's params, then is_perfect_match's, then the two
@@ -645,7 +669,10 @@ def list_jobs():
         offset,
     ]
 
-    cur.execute(query, full_params)
+    try:
+        cur.execute(query, full_params)
+    except psycopg2.errors.QueryCanceled:
+        return _search_timed_out(cur)
     jobs = cur.fetchall()
 
     # Non-subscribers receive only the title. The frontend renders synthetic

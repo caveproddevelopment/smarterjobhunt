@@ -93,7 +93,7 @@ export default function Landing() {
         <SEO
           title="JobBeggar - Search Company Career Pages Directly, Skip Job Boards"
           description="JobBeggar skips job boards and goes straight to company career pages. Filter by funded startups, Fortune 500, or major Indian companies. Title-variant matching with ranked results."
-          path="/home"
+          path="/"
         />
         <Navbar />
 
@@ -228,6 +228,8 @@ export default function Landing() {
                       <img
                         src="/images/WatchThisThmbnail.jpg"
                         alt="How does this work? Watch this."
+                        loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover"
                       />
                       <span className="absolute inset-0 flex items-center justify-center bg-ink/0 transition-colors group-hover:bg-ink/20">

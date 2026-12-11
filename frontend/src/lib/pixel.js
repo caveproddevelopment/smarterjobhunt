@@ -26,11 +26,20 @@ export function initPixel() {
     n.loaded = true
     n.version = '2.0'
     n.queue = []
-    t = b.createElement(e)
-    t.async = true
-    t.src = v
-    s = b.getElementsByTagName(e)[0]
-    s.parentNode.insertBefore(t, s)
+    // fbq() calls queue up until the script arrives, so it can wait until
+    // the page has loaded and gone idle: ~216 KB the first screen no longer
+    // waits on. Nothing tracked is lost.
+    const inject = () => {
+      t = b.createElement(e)
+      t.async = true
+      t.src = v
+      s = b.getElementsByTagName(e)[0]
+      s.parentNode.insertBefore(t, s)
+    }
+    const whenIdle = () =>
+      'requestIdleCallback' in f ? f.requestIdleCallback(inject, { timeout: 4000 }) : setTimeout(inject, 1500)
+    if (b.readyState === 'complete') whenIdle()
+    else f.addEventListener('load', whenIdle, { once: true })
   })(window, document, 'script', 'https://connect.facebook.net/en_US/fbevents.js')
   /* eslint-enable */
 

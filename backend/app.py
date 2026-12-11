@@ -1,8 +1,11 @@
+import os
+
 from flask import Flask, jsonify
 from flask_cors import CORS
 
 from config import Config
 from db.connection import init_pool, register_teardown, get_cursor
+import web_guards
 from routes import auth, billing, blog, contact, geo_ip, job_status, jobs, preferences, saved_searches, staging, title_variants
 
 
@@ -43,11 +46,32 @@ def _ensure_blog_tables(app):
         app.logger.warning("Could not ensure blog tables: %s", e)
 
 
+def _init_sentry():
+    """Error reports to Sentry, only when SENTRY_DSN is set (Railway
+    variable). No DSN = nothing is sent and nothing changes."""
+    dsn = os.environ.get("SENTRY_DSN")
+    if not dsn:
+        return
+    try:
+        import sentry_sdk
+        sentry_sdk.init(dsn=dsn, traces_sample_rate=0.0, send_default_pii=False,
+                        environment=os.environ.get("RAILWAY_ENVIRONMENT_NAME", "production"))
+    except Exception as e:  # noqa: BLE001 - monitoring must never stop the app
+        print(f"Sentry not started: {e}")
+
+
 def create_app():
+    _init_sentry()
     app = Flask(__name__)
     app.config.from_object(Config)
 
-    CORS(app, origins=app.config["FRONTEND_ORIGINS"], supports_credentials=True)
+    # max_age: logged-in requests carry an Authorization header, so the
+    # browser asks permission (an OPTIONS "preflight") before each one -- an
+    # extra round trip to the US for every action. Without max_age it
+    # re-asks almost every time; with it, the answer is remembered for 2
+    # hours (Chrome's ceiling).
+    CORS(app, origins=app.config["FRONTEND_ORIGINS"], supports_credentials=True, max_age=7200)
+    web_guards.init_app(app)
 
     init_pool(app)
     register_teardown(app)

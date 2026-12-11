@@ -41,7 +41,7 @@ export default function FilterSidebar({
     const count = companyTypeCounts[key]
     const countKnown = typeof count === 'number'
     if (countKnown) {
-      return <span className="text-ink">{count} jobs</span>
+      return <span className="text-ink">{count.toLocaleString()} jobs</span>
     }
     if (companyTypeCountsLoading) {
       return <span className="text-ink-soft/50">…</span>

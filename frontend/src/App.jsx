@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef } from 'react'
-import { Routes, Route, useLocation } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import Landing from './pages/Landing'
 import JobListings from './pages/JobListings'
 import Login from './pages/Login'
@@ -14,6 +14,7 @@ import PrivacyPolicy from './pages/PrivacyPolicy'
 import Blog from './pages/Blog'
 import BlogPost from './pages/BlogPost'
 import BlogModeration from './pages/BlogModeration'
+import NotFound from './pages/NotFound'
 import { AuthProvider } from './lib/auth'
 import { trackPageView } from './lib/pixel'
 
@@ -60,6 +61,10 @@ export default function App() {
         <Route path="/blog/moderation" element={<BlogModeration />} />
         <Route path="/blog/:id/edit" element={<Suspense fallback={null}><BlogEditor /></Suspense>} />
         <Route path="/blog/:slug" element={<BlogPost />} />
+        {/* Common guesses for the search page */}
+        <Route path="/jobs" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/search" element={<Navigate to="/dashboard" replace />} />
+        <Route path="*" element={<NotFound />} />
       </Routes>
     </AuthProvider>
   )
