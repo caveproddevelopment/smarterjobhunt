@@ -308,11 +308,25 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     result        JSONB
 );
 CREATE TABLE IF NOT EXISTS scrape_company_status (
-    company_id  INTEGER PRIMARY KEY,
+    run_id      INTEGER NOT NULL DEFAULT 0,
+    company_id  INTEGER NOT NULL,
     stage       TEXT NOT NULL,
     failed      BOOLEAN NOT NULL,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, company_id)
 );
+DO $$ BEGIN
+    -- Only alters (and locks) the table the first time, on the old layout.
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'scrape_company_status'::regclass
+                   AND attname = 'run_id' AND NOT attisdropped) THEN
+        ALTER TABLE scrape_company_status ADD COLUMN run_id INTEGER NOT NULL DEFAULT 0;
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint
+        WHERE conrelid = 'scrape_company_status'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE scrape_company_status DROP CONSTRAINT scrape_company_status_pkey;
+        ALTER TABLE scrape_company_status ADD PRIMARY KEY (run_id, company_id);
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS jobs_gone_log (
     job_id      INTEGER NOT NULL,
     company_id  INTEGER NOT NULL,
@@ -338,21 +352,23 @@ CREATE TABLE IF NOT EXISTS jobs_gone_log (
 #   * a company not being scraped (needs_review, inactive, ...) has its
 #     active jobs deactivated, because nothing verifies them;
 #   * a company whose fetch FAILED this run (rate-limited, timed out,
-#     unreachable -- scrape_company_status.failed, written by the scraper)
-#     is skipped: we couldn't look, so we don't close anything;
+#     unreachable, browser crashed -- scrape_company_status.failed for this
+#     run_id, written by the scraper) is skipped: we couldn't look, so we
+#     don't close anything;
 #   * there is no "protected" partial-scrape exception any more. Before, a
 #     company that returned under half its active jobs had none closed; that
 #     let URL-churn duplicates (Synergy's ?_=<timestamp>) pile up for good.
 #     "sharp_drop" still flags those companies in /review, for information.
 #
-# %s placeholders: the run's company-type values, twice (see _type_values).
+# %s placeholders: the run's company-type values twice, then the run id
+# (see _type_values).
 COMPANY_STATS_CTE = """
 WITH seen AS (
     SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL
 ), scope AS (
     SELECT id AS company_id FROM companies
     WHERE (company_type = ANY(%s::text[]) OR extra_company_types && %s::text[])
-      AND id NOT IN (SELECT company_id FROM scrape_company_status WHERE failed)
+      AND id NOT IN (SELECT company_id FROM scrape_company_status WHERE failed AND run_id = %s)
     UNION
     SELECT company_id FROM seen
 ), cstat AS (
@@ -380,15 +396,25 @@ WHERE j.is_active
 
 
 def _type_values(run):
-    """companies.company_type values a run covers, as the scraper selects them
-    (agent/company_source.py's company_type_db_values: 'midsize' and
-    'midmarket' are the same list). No run -> no type scope."""
+    """Parameters for COMPANY_STATS_CTE: the companies.company_type values a
+    run covers, as the scraper selects them (agent/company_source.py's
+    company_type_db_values: 'midsize' and 'midmarket' are the same list),
+    twice, then the run id whose scrape_company_status rows apply. No run ->
+    no type scope."""
     ctype = (run or {}).get("company_type") or ""
     if ctype in ("midsize", "midmarket"):
         vals = ["midmarket", "midsize"]
     else:
         vals = [ctype] if ctype else []
-    return [vals, vals]
+    return [vals, vals, (run or {}).get("id") or 0]
+
+
+def _fetch_health(cur, run_id):
+    """How many companies this run looked at, and how many of those fetches
+    failed (scrape_company_status, written by the scraper)."""
+    cur.execute("""SELECT count(*) AS checked, count(*) FILTER (WHERE failed) AS failed
+                   FROM scrape_company_status WHERE run_id = %s""", (run_id,))
+    return cur.fetchone()
 
 
 def _manual_removal_filter(cur):
@@ -444,6 +470,7 @@ def review_summary():
     cur.execute("SELECT count(*) AS n FROM jobs j, " + REACTIVATE_WHERE + filt)
     reactivate = cur.fetchone()["n"]
     types = _type_values(run)
+    health = _fetch_health(cur, types[-1])
     cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g", types)
     deactivate = cur.fetchone()["n"]
 
@@ -482,6 +509,8 @@ def review_summary():
             "reactivate_returning_jobs": reactivate,
             "deactivate_gone_jobs": deactivate,
             "protected_companies": 0,   # the partial-scrape exception was removed 2026-12-14
+            "companies_checked": health["checked"],
+            "failed_fetches": health["failed"],
             "sharp_drop_companies": sum(1 for c in companies if c["sharp_drop"]),
         },
         "companies": companies,
@@ -531,6 +560,22 @@ def approve_all():
         # for a person to approve it in the admin panel; nothing is promoted
         # or kept active by this, it only waits.
         if approved_by == "auto":
+            # First: did the scrape itself work? The closure check below can't
+            # see a run where most fetches failed (failed companies are left
+            # out of it), so a broken run looked clean to it (run 26: 894 of
+            # 964 fetches failed, 7,677 jobs closed). No per-company results
+            # at all also means something broke.
+            fail_limit = float(os.environ.get("AUTO_PROMOTE_MAX_FAILED_SHARE") or 0.2)
+            health = _fetch_health(cur, run_id)
+            if not health["checked"] or health["failed"] > fail_limit * health["checked"]:
+                cur.connection.rollback()
+                why = (f"{health['failed']} of {health['checked']} company fetches failed (over {fail_limit:.0%})"
+                       if health["checked"] else "the scraper recorded no per-company results")
+                return jsonify({"error": f"Auto-promote stopped: {why}. Check the scrape, then approve "
+                                         f"or discard in the admin panel.",
+                                "companies_checked": health["checked"],
+                                "failed_fetches": health["failed"]}), 409
+
             limit = float(os.environ.get("AUTO_PROMOTE_MAX_GONE_SHARE") or 0.4)
             cur.execute(COMPANY_STATS_CTE + " SELECT coalesce(sum(active), 0)::bigint AS active, "
                         "coalesce(sum(gone), 0)::bigint AS gone FROM cflag", _type_values(run))
