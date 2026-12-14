@@ -759,6 +759,14 @@ def _extract_domain(url: str) -> str:
 # Per-company outcome diagnostics
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Text in a browser-discovery outcome that means the browser itself broke
+# (as opposed to the website refusing the connection).
+BROWSER_BROKE_MARKERS = (
+    "Executable doesn't exist", "BrowserType.launch", "playwright not installed",
+    "Target closed", "has been closed", "browser has disconnected", "Connection closed",
+)
+
+
 def _classify_outcome(path: str, jobs_found: int, err: Optional[str], d: dict) -> tuple[str, str]:
     """Returns (stage, detail) explaining this company's result.
 
@@ -770,7 +778,10 @@ def _classify_outcome(path: str, jobs_found: int, err: Optional[str], d: dict) -
       website_parked                stored website is parked / for sale / placeholder
       blocked_bot_wall              Cloudflare / perfdrive / "Access Denied" wall
       no_careers_url_found          neither detect_ats() nor the real-browser
-                                    homepage scan found a careers page
+                                    homepage scan found a careers page (the
+                                    scan itself ran; a scan that crashed,
+                                    errored or timed out is scrape_browser_error,
+                                    website_unreachable or scrape_page_load_timeout)
       ats_detected_not_scraped      (legacy) ATS detected but no URL to scrape
       ats_api_board_not_found       ATS API returned 404 (usually a wrong slug)
       ats_api_rate_limited          ATS API returned 429
@@ -888,6 +899,19 @@ def _classify_outcome(path: str, jobs_found: int, err: Optional[str], d: dict) -
             "ERR_NAME_NOT_RESOLVED" in dout or "ERR_CONNECTION" in dout or "ERR_ADDRESS" in dout
             or "ERR_TUNNEL" in dout or dout.startswith("timeout") or dout == ""):
         return finish("website_unreachable", f"homepage_status={hs}; browser_discovery={dout}")
+    # The real browser never got to look at the homepage: it failed to start
+    # (run 26: "BrowserType.launch: Executable doesn't exist"), crashed, hit a
+    # page error or timed out. That is a failed fetch, not "this company has
+    # no careers page" -- recorded as failed, the company keeps its jobs.
+    if dout == "http2_error":
+        return finish("scrape_http2_error", f"homepage_status={hs}; browser_discovery={dout}")
+    if dout.startswith(("error", "homepage_load_failed")):
+        stage = ("website_unreachable"
+                 if "net::ERR_" in dout and not any(m in dout for m in BROWSER_BROKE_MARKERS)
+                 else "scrape_browser_error")
+        return finish(stage, f"homepage_status={hs}; browser_discovery={dout}")
+    if dout.startswith("timeout"):
+        return finish("scrape_page_load_timeout", f"homepage_status={hs}; browser_discovery={dout}")
     if ats != NO_ATS:
         return finish("ats_detected_not_scraped", (
             f"{ats}: detected but no careers URL to scrape (via {detect.get('detected_via')})"))

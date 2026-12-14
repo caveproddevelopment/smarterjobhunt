@@ -132,6 +132,33 @@ ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS plan_slot INTEGER;
 
 
 DEFAULT_BACKEND_URL = "https://smarterjobhunt-production.up.railway.app"
+BROWSER_CHECK_TIMEOUT = 120
+
+# Same definition as run_ingestion_db_async.py's STATUS_DDL (keep them in
+# step). Migrates the first version of the table (one row per company,
+# emptied every run) to one row per (run, company).
+STATUS_DDL = """
+CREATE TABLE IF NOT EXISTS scrape_company_status (
+    run_id      INTEGER NOT NULL DEFAULT 0,
+    company_id  INTEGER NOT NULL,
+    stage       TEXT NOT NULL,
+    failed      BOOLEAN NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, company_id)
+);
+DO $$ BEGIN
+    -- Only alters (and locks) the table the first time, on the old layout.
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'scrape_company_status'::regclass
+                   AND attname = 'run_id' AND NOT attisdropped) THEN
+        ALTER TABLE scrape_company_status ADD COLUMN run_id INTEGER NOT NULL DEFAULT 0;
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint
+        WHERE conrelid = 'scrape_company_status'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE scrape_company_status DROP CONSTRAINT scrape_company_status_pkey;
+        ALTER TABLE scrape_company_status ADD PRIMARY KEY (run_id, company_id);
+    END IF;
+END $$;
+"""
 PROMOTE_TIMEOUT = 900      # seconds; a big batch takes a few minutes to promote
 
 
@@ -226,12 +253,11 @@ class Cycle:
         return n
 
     def start(self):
-        # Fresh per-company outcomes for this run (same table as STATUS_DDL in
-        # run_ingestion_db_async.py; the backend reads it at approve-all).
-        self.cur.execute("""CREATE TABLE IF NOT EXISTS scrape_company_status (
-            company_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, failed BOOLEAN NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
-        self.cur.execute("DELETE FROM scrape_company_status")
+        # Per-company outcomes, one set of rows per run (same table as
+        # STATUS_DDL in run_ingestion_db_async.py; the backend reads this
+        # run's rows at approve-all). Kept as history, trimmed after 90 days.
+        self.cur.execute(STATUS_DDL)
+        self.cur.execute("DELETE FROM scrape_company_status WHERE updated_at < now() - interval '90 days'")
         self.cur.execute("INSERT INTO pipeline_runs (company_type, status, step, plan_date, plan_slot) "
                          "VALUES (%s, 'running', 'scrape_1', %s, %s) RETURNING id",
                          (self.type, self.plan_date, self.plan_slot))
@@ -270,7 +296,8 @@ class Cycle:
                 f.write("\n".join(names) + "\n")
             cmd += ["--companies-file", path]
         log(f"scrape {n}: {' '.join(cmd[1:])}")
-        rc = subprocess.call(cmd, cwd=HERE)
+        # The scraper records each company's outcome against this run.
+        rc = subprocess.call(cmd, cwd=HERE, env={**os.environ, "PIPELINE_RUN_ID": str(self.run_id)})
         staged = self.one("SELECT count(*) FROM jobs_staging")
         zero = self.zero_job_companies()
         self.stats[f"scrape_{n}"] = {"exit_code": rc, "staged_rows_after": staged,
@@ -398,10 +425,35 @@ class Cycle:
             "breakdown": {k: v for k, v in self.cur.fetchall()},
         }
 
+    def browser_check(self):
+        """Launch the scraper's browser once before scraping anything. If it
+        can't start (missing executable, broken build), fail the run here:
+        with no browser most companies "find" nothing, and run 26 closed
+        7,677 live jobs that way."""
+        code = ("import asyncio\n"
+                "from playwright.async_api import async_playwright\n"
+                "async def main():\n"
+                "    async with async_playwright() as p:\n"
+                "        b = await p.chromium.launch(headless=True)\n"
+                "        page = await b.new_page()\n"
+                "        await page.set_content('<p>ok</p>')\n"
+                "        await b.close()\n"
+                "asyncio.run(main())\n")
+        try:
+            r = subprocess.run([sys.executable, "-c", code], cwd=HERE, capture_output=True,
+                               text=True, timeout=BROWSER_CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"browser check: Chromium did not start within {BROWSER_CHECK_TIMEOUT}s")
+        if r.returncode != 0:
+            last = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+            raise RuntimeError("browser check failed, nothing scraped: " + " | ".join(last)[:400])
+        log("browser check: Chromium starts")
+
     def run(self):
         a = self.args
         self.start()
         try:
+            self.browser_check()
             rc, zero = self.scrape(1, a.max_workers)
             if self.one("SELECT count(*) FROM jobs_staging") == 0:
                 raise RuntimeError(f"scrape 1 staged no jobs (exit code {rc})")

@@ -55,6 +55,7 @@ Avoid deploying the Scraping-Agent while a scrape is running.
 
 ## What a run does (`run_daily_cycle.py`)
 
+0. **Browser check:** start Chromium once. If it can't start (missing executable, broken build), the run fails here and nothing is scraped or promoted.
 1. **Scrape 1:** normal scrape of every active company of the day's type (10 workers).
 2. **Scrape 2:** rescrape the companies that got 0 jobs (3 workers).
 3. **Scrape 3:** rescrape the ones still at 0 jobs (2 workers).
@@ -73,6 +74,7 @@ Avoid deploying the Scraping-Agent while a scrape is running.
   waiting for the admin panel's button.
 - `BACKEND_URL`: default `https://smarterjobhunt-production.up.railway.app`.
 - `AUTO_PROMOTE_MAX_GONE_SHARE` (a **backend** variable): default `0.4`. See below.
+- `AUTO_PROMOTE_MAX_FAILED_SHARE` (a **backend** variable): default `0.2`. See below.
 
 Each run's progress is in the `pipeline_runs` table: its plan date and slot,
 step, stats and result.
@@ -113,7 +115,21 @@ A run speaks for every company of its company type (`company_type` or
   found again stay active for good; SYNERGY HomeCare piled up ~5,500
   duplicates that way. `sharp_drop` still flags such companies in `/review`.
 
-**Run-level breaker:** an *automatic* promotion that would deactivate more than
+**Failed fetches keep their jobs.** A company whose fetch failed in *this*
+run (rate-limited, timed out, unreachable, blocked, or the browser crashed or
+could not start) is left out: we couldn't look, so nothing is closed.
+Outcomes are in `scrape_company_status`, one row per (run, company), kept for
+90 days as history. A crashed homepage scan counts as a failure
+(`scrape_browser_error`), not as `no_careers_url_found`.
+
+**Run-level breakers** (automatic promotion only; a person can still approve):
+
+- More than `AUTO_PROMOTE_MAX_FAILED_SHARE` (a backend variable, default 20%)
+  of the run's company fetches failed, or the scraper recorded no per-company
+  results at all. Run 26 (14 Dec) had 894 of 964 fail because the browser was
+  missing; the closure breaker below couldn't see it, since failed companies
+  are left out of it.
+- An *automatic* promotion that would deactivate more than
 `AUTO_PROMOTE_MAX_GONE_SHARE` (default 40%) of the type's active jobs is
 refused (409) and the run stays **awaiting_approval**, because the scrape itself
 probably broke. Nothing is kept active by this; the pipeline waits until a person

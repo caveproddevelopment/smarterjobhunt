@@ -342,3 +342,45 @@ def test_fetch_failure_stages():
     import run_ingestion_db_async as r
     assert r.is_fetch_failure("ats_api_rate_limited") and r.is_fetch_failure("timeout_in_scrape")
     assert not r.is_fetch_failure("ats_api_empty_board") and not r.is_fetch_failure("ok_ats_api")
+
+
+
+# ---- a crashed homepage scan is a failed fetch, not "no careers page" ----------
+
+def _no_path(dout, hs="200"):
+    return _classify_outcome("unknown", 0, None, {"detect": {"homepage_status": hs},
+                                                  "discover": {"outcome": dout}})
+
+
+def test_browser_that_cannot_start_is_a_failed_fetch():
+    import run_ingestion_db_async as r
+    stage, detail = _no_path("error: BrowserType.launch: Executable doesn't exist at "
+                             "/root/.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell")
+    assert stage == "scrape_browser_error" and r.is_fetch_failure(stage)
+    assert "Executable doesn't exist" in detail
+
+
+def test_browser_crash_during_homepage_scan_is_a_failed_fetch():
+    import run_ingestion_db_async as r
+    stage, _ = _no_path("homepage_load_failed: TargetClosedError: Target page, context or browser has been closed")
+    assert stage == "scrape_browser_error" and r.is_fetch_failure(stage)
+
+
+def test_site_refusing_the_browser_is_unreachable():
+    import run_ingestion_db_async as r
+    stage, _ = _no_path("homepage_load_failed: Error: Page.goto: net::ERR_EMPTY_RESPONSE at https://x.test/")
+    assert stage == "website_unreachable" and r.is_fetch_failure(stage)
+
+
+def test_homepage_scan_timeout_and_http2_are_failed_fetches():
+    import run_ingestion_db_async as r
+    for dout, want in (("timeout after 35s", "scrape_page_load_timeout"), ("http2_error", "scrape_http2_error")):
+        stage, _ = _no_path(dout)
+        assert stage == want and r.is_fetch_failure(stage)
+
+
+def test_scan_that_ran_and_found_nothing_is_still_no_careers_page():
+    import run_ingestion_db_async as r
+    for dout in ("no_careers_link_on_homepage", ""):
+        stage, _ = _no_path(dout)
+        assert stage == "no_careers_url_found" and not r.is_fetch_failure(stage)
