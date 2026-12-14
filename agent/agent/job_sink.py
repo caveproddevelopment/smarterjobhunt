@@ -38,6 +38,8 @@ import csv
 import datetime
 from abc import ABC, abstractmethod
 
+from .url_normalize import normalize_job_url
+
 OUTPUT_FIELDS = [
     "company_name", "job_title", "department", "location", "apply_url",
     "posted_at", "funding_round", "funding_amount", "funding_date",
@@ -112,7 +114,7 @@ class PostgresJobSink(JobSink):
                     skipped_unknown_company += 1
                     continue
 
-                source_url = job.get("apply_url") or ""
+                source_url = normalize_job_url(job.get("apply_url") or "")
                 date_posted = _resolve_date_posted(
                     job.get("posted_at", ""), job.get("scraped_at", "")
                 )
@@ -232,7 +234,7 @@ class StagingJobSink(JobSink):
                     skipped_unknown_company += 1
                     continue
 
-                source_url = job.get("apply_url") or ""
+                source_url = normalize_job_url(job.get("apply_url") or "")
                 date_posted = _resolve_date_posted(
                     job.get("posted_at", ""), job.get("scraped_at", "")
                 )

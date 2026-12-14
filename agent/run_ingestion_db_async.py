@@ -147,6 +147,52 @@ def _save_results_to_db(conn, batch_id: str, rows: list) -> None:
         cur.close()
 
 
+# 2026-12-14: each company's latest outcome, read by the backend's approve-all.
+# A company whose fetch FAILED (rate-limited, timed out, unreachable, blocked,
+# crashed) keeps its jobs that run: we could not look, so nothing is closed.
+# A company we reached keeps nothing it no longer lists. run_daily_cycle.py
+# empties this table when a run starts; scrape passes 2 and 3 overwrite it.
+STATUS_DDL = """
+CREATE TABLE IF NOT EXISTS scrape_company_status (
+    company_id  INTEGER PRIMARY KEY,
+    stage       TEXT NOT NULL,
+    failed      BOOLEAN NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+FETCH_FAILURE_STAGES = {
+    "ats_api_rate_limited", "ats_api_error", "blocked_bot_wall", "website_unreachable",
+    "website_ssl_error", "scrape_http2_error", "scrape_hard_timeout",
+    "scrape_page_load_timeout", "scrape_page_error", "scrape_browser_error", "exception",
+}
+
+
+def is_fetch_failure(stage: str) -> bool:
+    return stage in FETCH_FAILURE_STAGES or (stage or "").startswith("timeout_in_")
+
+
+def _save_status_to_db(conn, rows: list) -> None:
+    if not rows:
+        return
+    cur = conn.cursor()
+    try:
+        cur.execute(STATUS_DDL)
+        for r in rows:
+            cur.execute(
+                """INSERT INTO scrape_company_status (company_id, stage, failed)
+                   SELECT id, %s, %s FROM companies WHERE name = %s
+                   ON CONFLICT (company_id) DO UPDATE
+                   SET stage = EXCLUDED.stage, failed = EXCLUDED.failed, updated_at = now()""",
+                (r["stage"], is_fetch_failure(r["stage"]), r["company_name"]))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
 def _append_results_to_csv(path: str, rows: list) -> None:
     if not rows:
         return
@@ -292,6 +338,10 @@ async def main():
         results_table_ok = _ensure_results_table(conn)
 
         def save_results(rows):
+            try:
+                _save_status_to_db(conn, rows)
+            except Exception as e:
+                print(f"[run_ingestion_db_async] Saving company status failed: {e}", flush=True)
             if results_table_ok:
                 try:
                     _save_results_to_db(conn, batch_id, rows)

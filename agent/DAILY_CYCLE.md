@@ -62,7 +62,7 @@ Avoid deploying the Scraping-Agent while a scrape is running.
 5. **Backfill 1:** fetch descriptions (up to 240 minutes).
 6. **Backfill 2:** retry the failures slowly (1 request per site, up to 120 minutes), then read PDF and Word job ads.
 7. **Finalize:** approve rows with a real description, reject the rest, and set the run to **awaiting_approval**.
-8. **Promote (automatic):** the worker calls the backend's `POST /api/admin/staging/approve-all`, the same step as the admin panel's **Approve all & promote** button: reactivate returning jobs, deactivate gone jobs (protected companies skipped), promote new jobs, empty `jobs_staging`. The run shows `approved_by = auto`. If the call fails (backend down or slow), the run stays **awaiting_approval** and the worker tries again on its next check; the admin button still works too. A failed run's leftover rows are discarded the same way, so the next type can start.
+8. **Promote (automatic):** the worker calls the backend's `POST /api/admin/staging/approve-all`, the same step as the admin panel's **Approve all & promote** button: reactivate returning jobs, deactivate every job of the run's company type that the scrape did not find, promote new jobs, empty `jobs_staging`. The run shows `approved_by = auto`. If an automatic promotion would deactivate more than 40% of the type's active jobs, it stops and waits for a person to approve it (see below). If the call fails (backend down or slow), the run stays **awaiting_approval** and the worker tries again on its next check; the admin button still works too. A failed run's leftover rows are discarded the same way, so the next type can start.
 
 ## Auto-promotion settings (Scraping-Agent variables)
 
@@ -72,6 +72,7 @@ Avoid deploying the Scraping-Agent while a scrape is running.
 - `AUTO_PROMOTE`: `1` (default) promotes automatically; `0` goes back to
   waiting for the admin panel's button.
 - `BACKEND_URL`: default `https://smarterjobhunt-production.up.railway.app`.
+- `AUTO_PROMOTE_MAX_GONE_SHARE` (a **backend** variable): default `0.4`. See below.
 
 Each run's progress is in the `pipeline_runs` table: its plan date and slot,
 step, stats and result.
@@ -90,12 +91,35 @@ All calls need the `X-Admin-Key` header (the backend's `ADMIN_API_KEY`).
 
 | Call | What it does |
 |---|---|
-| `GET /api/admin/staging/review` | Today's run and its step. `can_approve`. What approval would change: `promote_new_jobs`, `reactivate_returning_jobs`, `deactivate_gone_jobs`, `protected_companies`. Rejections by reason. A per-company table (`new_jobs`, `still_listed`, `would_deactivate`, `protected`). |
+| `GET /api/admin/staging/review` | Today's run and its step. `can_approve`. What approval would change: `promote_new_jobs`, `reactivate_returning_jobs`, `deactivate_gone_jobs`, `sharp_drop_companies` (`protected_companies` is always 0). Rejections by reason. A per-company table (`new_jobs`, `still_listed`, `would_deactivate`, `sharp_drop`, `returned_nothing`), including companies of the type that returned no jobs. |
 | `GET /api/admin/staging?review_status=approved&limit=50` | Sample of the new jobs. |
 | `GET /api/admin/staging/runs` | History of daily runs. |
-| `POST /api/admin/staging/approve-all` `{"run_id": N, "approved_by": "name"}` | **Approve all & promote**, in one transaction: reactivate returning jobs, deactivate gone jobs (protected companies skipped, logged in `jobs_gone_log`), promote new jobs, empty `jobs_staging`. Returns the counts plus active-job totals. Refused (409) unless run N is the latest and awaiting approval, so a double click does nothing. |
+| `POST /api/admin/staging/approve-all` `{"run_id": N, "approved_by": "name"}` | **Approve all & promote**, in one transaction: reactivate returning jobs, deactivate every job of the type the scrape did not find (logged in `jobs_gone_log`), promote new jobs, empty `jobs_staging`. Returns the counts plus active-job totals. Refused (409) unless run N is the latest and awaiting approval, so a double click does nothing. |
 | `POST /api/admin/staging/discard` `{"run_id": N}` | Throw the batch away without touching live jobs. |
 
-A company is **protected** when at least 10 of its active jobs vanished, and
-they make up most of its jobs. That is almost always a partial scrape, so its
-jobs are left alone.
+## Which jobs are deactivated (rule since 2026-12-14)
+
+**A job the scrape did not find is deactivated.** No job is better than a bad
+job; a job that comes back is reactivated by the next run that finds it.
+
+A run speaks for every company of its company type (`company_type` or
+`extra_company_types`, any `listing_status`) plus any company in staging:
+
+- A company that returned 0 jobs has all its active jobs deactivated.
+- A company that is not scraped (`needs_review`, `inactive`, ...) has its
+  active jobs deactivated, because nothing verifies them.
+- There is no per-company exception. The old **protected** rule (a company
+  that lost most of its jobs at once was left alone) let jobs that were never
+  found again stay active for good; SYNERGY HomeCare piled up ~5,500
+  duplicates that way. `sharp_drop` still flags such companies in `/review`.
+
+**Run-level breaker:** an *automatic* promotion that would deactivate more than
+`AUTO_PROMOTE_MAX_GONE_SHARE` (default 40%) of the type's active jobs is
+refused (409) and the run stays **awaiting_approval**, because the scrape itself
+probably broke. Nothing is kept active by this; the pipeline waits until a person
+approves the batch in the admin panel (or discards it).
+
+**Links:** tracking and cache-buster parameters (`utm_*`, `gclid`, `fbclid`,
+`msclkid`, and `_=<timestamp>`) are stripped from job links before they are
+staged (`agent/url_normalize.py`), so a link that changes on every page load
+is still the same job.

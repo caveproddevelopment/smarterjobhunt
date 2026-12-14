@@ -44,7 +44,7 @@ Each run (recorded in pipeline_runs, so the admin panel can show where it is):
 Then the batch is promoted: the worker calls the backend's
 POST /api/admin/staging/approve-all -- the same step as the admin panel's
 "Approve all & promote" button -- which reactivates returning jobs,
-deactivates jobs that are gone (protected companies skipped), promotes the
+deactivates every job of the type the scrape did not find, promotes the
 new jobs and empties jobs_staging. If that call fails (backend down, slow),
 the run stays 'awaiting_approval' and the worker tries again on its next
 check; the admin button still works too. A failed run's leftover rows in
@@ -226,6 +226,12 @@ class Cycle:
         return n
 
     def start(self):
+        # Fresh per-company outcomes for this run (same table as STATUS_DDL in
+        # run_ingestion_db_async.py; the backend reads it at approve-all).
+        self.cur.execute("""CREATE TABLE IF NOT EXISTS scrape_company_status (
+            company_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, failed BOOLEAN NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+        self.cur.execute("DELETE FROM scrape_company_status")
         self.cur.execute("INSERT INTO pipeline_runs (company_type, status, step, plan_date, plan_slot) "
                          "VALUES (%s, 'running', 'scrape_1', %s, %s) RETURNING id",
                          (self.type, self.plan_date, self.plan_slot))
@@ -283,7 +289,7 @@ class Cycle:
         c["junk_title"] = self.exec("rejected: junk/placeholder title", r"""
             UPDATE jobs_staging SET review_status='rejected', reject_reason='junk/placeholder title'
             WHERE review_status='pending'
-              AND btrim(title) ~* '^(apply now|apply|careers?|jobs?|job openings?|open positions?|current openings?|home|menu|navigation|login|log in|sign in|search jobs?|view all jobs?|n/?a|null|undefined|lorem ipsum|test|read more|learn more|click here)$'""")
+              AND btrim(title) ~* '^(apply now|apply|careers?|jobs?|job openings?|open positions?|current openings?|home|menu|navigation|login|log in|sign in|search jobs?|view all jobs?|n/?a|null|undefined|lorem ipsum|test|read more|learn more|click here|read (the )?full (job )?description|view (job|details|job details|position|opening)|job details|more details|details|see details|join our team)$'""")
         c["no_source_url"] = self.exec("rejected: no source_url", """
             UPDATE jobs_staging SET review_status='rejected', reject_reason='no source_url'
             WHERE review_status='pending' AND (source_url IS NULL OR btrim(source_url)='')""")
