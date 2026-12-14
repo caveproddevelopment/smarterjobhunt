@@ -39,6 +39,15 @@ def _run(client, cur, status="awaiting_approval"):
     return cur.fetchone()[0]
 
 
+def _statuses(cur, run_id, ok=0, failed=0):
+    """Per-company scrape outcomes for a run, as the scraper records them."""
+    for i in range(ok + failed):
+        cid = _company(cur, f"Status{run_id}-{i}-{uuid.uuid4().hex[:6]}")
+        cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (run_id, cid, "scrape_browser_error" if i < failed else "ok_ats_api", i < failed))
+
+
 def _scenario(client, cur):
     """Run type creative_jobs.
     Acme: 1 still listed, 1 gone, 1 returning, 1 new.
@@ -74,7 +83,8 @@ def test_review_previews_without_changing_anything(setup):
     assert body["run"]["id"] == run_id
     assert body["live_changes"] == {"promote_new_jobs": 1, "reactivate_returning_jobs": 1,
                                     "deactivate_gone_jobs": 21, "protected_companies": 0,
-                                    "sharp_drop_companies": 1}
+                                    "sharp_drop_companies": 1, "companies_checked": 0,
+                                    "failed_fetches": 0}
     by_name = {c["name"]: c for c in body["companies"]}
     assert by_name["Big"]["sharp_drop"] is True and by_name["Big"]["would_deactivate"] == 18
     assert by_name["Acme"]["would_deactivate"] == 1 and by_name["Acme"]["new_jobs"] == 1
@@ -146,9 +156,9 @@ def test_company_whose_fetch_failed_keeps_its_jobs(setup):
     empty = _company(cur, "Empty", "creative_jobs")
     closed = _job(cur, empty, "e/1")
     run_id = _run(client, cur)
-    cur.execute("INSERT INTO scrape_company_status (company_id, stage, failed) VALUES "
-                "(%s, 'ats_api_rate_limited', true), (%s, 'ats_api_empty_board', false)",
-                (limited, empty))
+    cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) VALUES "
+                "(%s, %s, 'ats_api_rate_limited', true), (%s, %s, 'ats_api_empty_board', false)",
+                (run_id, limited, run_id, empty))
     body = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "tester"}).get_json()
     assert body["deactivated"] == 1
@@ -161,6 +171,7 @@ def test_auto_promote_stops_when_most_of_the_segment_would_vanish(setup):
     client, conn = setup
     cur = conn.cursor()
     gone, back, untouched, silent, extra, run_id = _scenario(client, cur)  # 21 of 25 in scope
+    _statuses(cur, run_id, ok=10)          # the scrape itself worked
     resp = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "auto"})
     assert resp.status_code == 409 and resp.get_json()["would_deactivate"] == 21
@@ -209,3 +220,99 @@ def test_manual_removals_are_never_reactivated(setup):
     assert body["reactivated"] == 1
     cur.execute("SELECT id, is_active FROM jobs")
     assert dict(cur.fetchall()) == {manual: False, was_gone: True}
+
+
+def test_auto_promote_stops_when_too_many_fetches_failed(setup):
+    """Run 26: 894 of 964 fetches failed (no browser), so failed companies were
+    left out of the closure check and it looked clean. Over 20% failed ->
+    automatic promotion waits for a person; nothing changes."""
+    client, conn = setup
+    cur = conn.cursor()
+    acme = _company(cur, "Acme", "creative_jobs")
+    _job(cur, acme, "a/1")
+    _stage(cur, acme, "a/new")
+    run_id = _run(client, cur)
+    _statuses(cur, run_id, ok=7, failed=3)      # 30% failed
+    resp = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "auto"})
+    body = resp.get_json()
+    assert resp.status_code == 409 and body["failed_fetches"] == 3 and body["companies_checked"] == 10
+    assert "3 of 10 company fetches failed" in body["error"]
+    cur.execute("SELECT count(*) FROM jobs WHERE is_active")
+    assert cur.fetchone()[0] == 1
+    cur.execute("SELECT status FROM pipeline_runs WHERE id = %s", (run_id,))
+    assert cur.fetchone()[0] == "awaiting_approval"
+    review = client.get("/api/admin/staging/review", headers=H).get_json()
+    assert review["live_changes"]["failed_fetches"] == 3 and review["live_changes"]["companies_checked"] == 10
+    # A person can still decide.
+    ok = client.post("/api/admin/staging/approve-all", headers=H,
+                     json={"run_id": run_id, "approved_by": "aatish"})
+    assert ok.status_code == 200
+
+
+def test_auto_promote_goes_ahead_at_20_percent_or_less(setup):
+    client, conn = setup
+    cur = conn.cursor()
+    acme = _company(cur, "Acme", "creative_jobs")
+    _job(cur, acme, "a/1")
+    _stage(cur, acme, "a/1", "rejected", "already in jobs")
+    _stage(cur, acme, "a/new")
+    run_id = _run(client, cur)
+    _statuses(cur, run_id, ok=8, failed=2)      # exactly 20%
+    resp = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "auto"})
+    assert resp.status_code == 200 and resp.get_json()["promoted"] == 1
+
+
+def test_auto_promote_stops_when_no_company_results_were_recorded(setup):
+    client, conn = setup
+    cur = conn.cursor()
+    acme = _company(cur, "Acme", "creative_jobs")
+    _stage(cur, acme, "a/new")
+    run_id = _run(client, cur)
+    resp = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "auto"})
+    assert resp.status_code == 409 and "no per-company results" in resp.get_json()["error"]
+
+
+def test_only_this_runs_failures_keep_jobs(setup):
+    """A company that failed in an EARLIER run but was reached this run has
+    its unlisted jobs closed: statuses are per run now, not overwritten."""
+    client, conn = setup
+    cur = conn.cursor()
+    acme = _company(cur, "Acme", "creative_jobs")
+    _job(cur, acme, "a/1")
+    _stage(cur, acme, "a/1", "rejected", "already in jobs")
+    old_fail = _company(cur, "WasDown", "creative_jobs")
+    stale = _job(cur, old_fail, "w/1")
+    run_id = _run(client, cur)
+    cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) VALUES "
+                "(%s, %s, 'website_unreachable', true), (%s, %s, 'ats_api_empty_board', false)",
+                (run_id - 1, old_fail, run_id, old_fail))
+    body = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "tester"}).get_json()
+    assert body["deactivated"] == 1
+    cur.execute("SELECT is_active FROM jobs WHERE id = %s", (stale,))
+    assert cur.fetchone()[0] is False
+    cur.execute("SELECT count(*) FROM scrape_company_status WHERE company_id = %s", (old_fail,))
+    assert cur.fetchone()[0] == 2                 # both runs' rows kept as history
+
+
+def test_status_table_migrates_from_one_row_per_company(setup):
+    """The first layout (company_id primary key, no run_id) is upgraded in
+    place; existing rows become run 0."""
+    client, conn = setup
+    cur = conn.cursor()
+    client.get("/api/admin/staging/runs", headers=H)
+    cur.execute("DROP TABLE scrape_company_status")
+    cur.execute("CREATE TABLE scrape_company_status (company_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, "
+                "failed BOOLEAN NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+    cid = _company(cur, "Old")
+    cur.execute("INSERT INTO scrape_company_status (company_id, stage, failed) VALUES (%s, 'x', true)", (cid,))
+    assert client.get("/api/admin/staging/review", headers=H).status_code == 200
+    cur.execute("SELECT run_id FROM scrape_company_status WHERE company_id = %s", (cid,))
+    assert cur.fetchone()[0] == 0
+    cur.execute("""SELECT a.attname FROM pg_constraint c JOIN pg_attribute a
+                   ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                   WHERE c.conrelid = 'scrape_company_status'::regclass AND c.contype = 'p'""")
+    assert sorted(r[0] for r in cur.fetchall()) == ["company_id", "run_id"]
