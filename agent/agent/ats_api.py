@@ -461,6 +461,12 @@ def _fetch_workday(token: str, fetch_descriptions: bool = True, fetch_details: b
         offset += WORKDAY_PAGE_SIZE
         if len(page) < WORKDAY_PAGE_SIZE or (total and offset >= total) or _paging_expired():
             break
+    # Run 27: J&J came back with exactly 200 of ~1,474, BMS and BD with 120.
+    # A board that reported more jobs than we got is a partial list; say so,
+    # so its missing jobs aren't treated as closed.
+    d = getattr(_CALL, "diag", None)
+    if d is not None and total and len(postings) < total and "truncated" not in d:
+        d["truncated"] = f"workday returned {len(postings)} of {total}"
 
     snippets = (_map_details(lambda p: detail_workday(host, tenant, site, p.get("externalPath", "")), postings)
                 if fetch_details else [""] * len(postings))

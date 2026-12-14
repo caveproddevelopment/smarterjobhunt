@@ -89,6 +89,7 @@ import psycopg2.extras
 import requests
 
 from agent.company_source import company_type_db_values
+from agent.url_normalize import JOB_URL_NORM_SQL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
@@ -320,16 +321,23 @@ class Cycle:
         c["no_source_url"] = self.exec("rejected: no source_url", """
             UPDATE jobs_staging SET review_status='rejected', reject_reason='no source_url'
             WHERE review_status='pending' AND (source_url IS NULL OR btrim(source_url)='')""")
+        # Links are compared after job_url_norm_v1() (tracking / cache-buster
+        # parameters removed), the same way the backend matches them, so a
+        # job stored as ".../1037164?_=1702..." is "already in jobs" when
+        # scraped again as ".../1037164".
+        self.cur.execute(JOB_URL_NORM_SQL)
+        self.conn.commit()
         c["duplicate"] = self.exec("rejected: duplicate (same company + link)", """
             UPDATE jobs_staging s SET review_status='rejected', reject_reason='duplicate across staging'
-            FROM (SELECT company_id, source_url, min(id) AS keep FROM jobs_staging
-                  WHERE source_url IS NOT NULL GROUP BY company_id, source_url HAVING count(*)>1) d
-            WHERE s.company_id=d.company_id AND s.source_url=d.source_url AND s.id<>d.keep
+            FROM (SELECT company_id, job_url_norm_v1(source_url) AS url, min(id) AS keep FROM jobs_staging
+                  WHERE source_url IS NOT NULL GROUP BY 1, 2 HAVING count(*)>1) d
+            WHERE s.company_id=d.company_id AND job_url_norm_v1(s.source_url)=d.url AND s.id<>d.keep
               AND s.review_status='pending'""")
         c["already_in_jobs"] = self.exec("rejected: already in jobs", """
             UPDATE jobs_staging s SET review_status='rejected', reject_reason='already in jobs'
             WHERE s.review_status='pending' AND EXISTS (SELECT 1 FROM jobs j
-                  WHERE j.company_id=s.company_id AND j.source_url=s.source_url)""")
+                  WHERE j.company_id=s.company_id
+                    AND job_url_norm_v1(j.source_url)=job_url_norm_v1(s.source_url))""")
         c["pending_after_cleanup"] = self.one(
             "SELECT count(*) FROM jobs_staging WHERE review_status='pending'")
         self.stats["cleanup"] = c

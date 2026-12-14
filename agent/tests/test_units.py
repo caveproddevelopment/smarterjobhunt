@@ -292,8 +292,43 @@ def test_normalize_strips_apploi_cache_buster():
 def test_normalize_strips_tracking_keeps_job_ids():
     assert (normalize_job_url("https://boards.greenhouse.io/x/jobs?gh_jid=123&utm_source=li&gclid=z")
             == "https://boards.greenhouse.io/x/jobs?gh_jid=123")
-    assert (normalize_job_url("https://x.com/job?jobId=9&_=abc")          # "_" not a timestamp: kept
-            == "https://x.com/job?jobId=9&_=abc")
+    # "_" is a cache buster whatever its value (run 27: Synergy links kept "_=")
+    assert normalize_job_url("https://x.com/job?jobId=9&_=abc") == "https://x.com/job?jobId=9"
+    assert normalize_job_url("https://x.com/job?_=17&jobId=9#top") == "https://x.com/job?jobId=9#top"
+    assert normalize_job_url("https://x.com/job?utm_a=1&_=2") == "https://x.com/job"
+    # a parameter that merely ends in "_" or starts with it is kept
+    assert normalize_job_url("https://x.com/job?id_=4&_x=5") == "https://x.com/job?id_=4&_x=5"
+
+
+def test_normalize_matches_postgres_function():
+    """normalize_job_url() and job_url_norm_v1() must agree on every link,
+    or live jobs stop matching their scrape. Needs SJH_TEST_DATABASE_URL."""
+    import os
+    import pytest
+    url = os.environ.get("SJH_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("SJH_TEST_DATABASE_URL not set")
+    import psycopg2
+    from agent.url_normalize import JOB_URL_NORM_SQL
+    links = [
+        "https://apploi.com/view/1037164?_=1702500000123",
+        "https://x.com/job?jobId=9&_=abc", "https://x.com/job?_=17&jobId=9#top",
+        "https://x.com/job?utm_a=1&_=2", "https://x.com/job?id_=4&_x=5",
+        "https://boards.greenhouse.io/x/jobs?gh_jid=123&utm_source=li&gclid=z",
+        "https://x.com/careers/#/job/77?ref=a", "https://x.com/a?b=1&c=2", "https://x.com/a?b=1&&c=2",
+        "https://x.com/a?", "https://x.com/job/1/", "https://x.com/a?UTM_Source=X&Q=1",
+    ]
+    conn = psycopg2.connect(url)
+    try:
+        cur = conn.cursor()
+        cur.execute("CREATE TEMP TABLE jobs (company_id int, source_url text)")
+        cur.execute(JOB_URL_NORM_SQL)
+        for u in links:
+            cur.execute("SELECT job_url_norm_v1(%s)", (u,))
+            assert cur.fetchone()[0] == normalize_job_url(u), u
+    finally:
+        conn.rollback()
+        conn.close()
 
 
 def test_normalize_leaves_untouched_links_exactly_as_they_were():
@@ -384,3 +419,43 @@ def test_scan_that_ran_and_found_nothing_is_still_no_careers_page():
     for dout in ("no_careers_link_on_homepage", ""):
         stage, _ = _no_path(dout)
         assert stage == "no_careers_url_found" and not r.is_fetch_failure(stage)
+
+
+# ---- partial lists (run 27, 2026-12-14) -------------------------------------
+
+def test_workday_list_shorter_than_its_total_is_marked_truncated():
+    """Run 27: J&J came back with exactly 200 of ~1,474. A shorter list than
+    the board's own total is partial, so its company closes nothing."""
+    full = {"total": 100, "jobPostings": [{"title": f"J{i}", "externalPath": f"/job/x/{i}"}
+                                          for i in range(20)]}
+    short = {"total": 0, "jobPostings": [{"title": "Last", "externalPath": "/job/x/last"}]}
+    diag = {}
+    with mock.patch.object(ats_api.requests, "post", side_effect=[_WdResp(200, full), _WdResp(200, short)]), \
+         mock.patch.object(ats_api.time, "sleep"):
+        jobs = ats_api.fetch_jobs("workday", "h.wd1.myworkdayjobs.com|t|s", diag=diag)
+    assert len(jobs) == 21
+    assert diag["truncated"] == "workday returned 21 of 100"
+    d = {"fetch": diag, "ats": {"ats": "workday"}}
+    assert _classify_outcome("ats_api", 21, None, d)[0] == "ok_ats_api_partial"
+
+
+def test_complete_workday_list_is_not_truncated():
+    page = {"total": 1, "jobPostings": [{"title": "Nurse", "externalPath": "/job/x/1"}]}
+    diag = {}
+    with mock.patch.object(ats_api.requests, "post", return_value=_WdResp(200, page)), \
+         mock.patch.object(ats_api.time, "sleep"):
+        ats_api.fetch_jobs("workday", "h.wd1.myworkdayjobs.com|t|s", diag=diag)
+    assert "truncated" not in diag
+    assert _classify_outcome("ats_api", 1, None, {"fetch": diag, "ats": {}})[0] == "ok_ats_api"
+
+
+def test_career_scrape_cut_short_is_partial():
+    for stopped in ("page_limit_15", "time_budget_40s", "click_failed: TimeoutError"):
+        d = {"scrape": {"pagination": {"stopped": stopped}}, "ats": {}}
+        assert _classify_outcome("career_scrape", 50, None, d)[0] == "ok_career_scrape_partial", stopped
+    d = {"scrape": {"outcome": "hard_timeout", "partial_jobs_kept": 9}, "ats": {}}
+    assert _classify_outcome("career_scrape", 9, None, d)[0] == "ok_career_scrape_partial"
+    # Paging that ran out of pages on its own is a complete list.
+    for stopped in ("no_pager_found", "no_new_jobs_after_2_clicks", ""):
+        d = {"scrape": {"pagination": {"stopped": stopped}}, "ats": {}}
+        assert _classify_outcome("career_scrape", 50, None, d)[0] == "ok_career_scrape", stopped
