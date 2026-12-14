@@ -335,53 +335,100 @@ CREATE TABLE IF NOT EXISTS jobs_gone_log (
     run_id      INTEGER,
     logged_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+""" + r"""
+-- Each step only runs (and locks) the first time.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'jobs_gone_log'::regclass
+                   AND attname = 'reason' AND NOT attisdropped) THEN
+        ALTER TABLE jobs_gone_log ADD COLUMN reason TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'job_url_norm_v1') THEN
+        CREATE FUNCTION job_url_norm_v1(u text) RETURNS text
+        LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $f$
+            SELECT regexp_replace(regexp_replace(regexp_replace(u,
+                '([?&])(?:utm_[^=&#]*|gclid|fbclid|msclkid|dclid|yclid|mc_cid|mc_eid|_)=[^&#]*', '\1', 'gi'),
+                '([?&])&+', '\1', 'g'),
+                '[?&]+(#|$)', '\1', 'g')
+        $f$;
+    END IF;
+    IF to_regclass('jobs_company_url_norm_idx') IS NULL THEN
+        CREATE INDEX jobs_company_url_norm_idx ON jobs (company_id, job_url_norm_v1(source_url));
+    END IF;
+END $$;
 """
+# job_url_norm_v1() above is a copy of JOB_URL_NORM_SQL in
+# agent/agent/url_normalize.py (the backend and the scraper deploy
+# separately) -- keep the two identical.
+
+# Scrape outcomes (scrape_company_status.stage) after which a company's
+# missing jobs may be closed: we saw its whole list. Everything else --
+# fetch failures, partial lists (ok_*_partial), "no careers page found",
+# "all links filtered out", "invalid page", ... -- keeps its jobs that run.
+# Run 26/27: those other stages were recorded as failed=false and closed
+# live jobs at companies whose page we never actually read.
+CLOSABLE_STAGES = ("ok_ats_api", "ok_career_scrape", "ats_api_empty_board")
+
+# A company we did read, that lost at least HOLD_MIN_GONE jobs and under
+# half of its active jobs were seen, is held: nothing closed, flagged in
+# /review. Run 27: Workday boards cut off at exactly 120 or 200 jobs, other
+# sites at 50 or 1,700, and approve-all would have closed ~3,300 live jobs.
+# Safe to have again now that links are matched after normalising (the
+# old version of this exception is what let Synergy's ?_= duplicates pile
+# up); duplicates are closed separately, see DUPLICATES_SQL.
+HOLD_MIN_GONE = int(os.environ.get("HOLD_MIN_GONE") or 50)
 
 # Which companies' live jobs the batch speaks for, and how many of their
 # active jobs are no longer listed.
 #
-# Rule (2026-12-14): a job the scrape did not find is deactivated. No job is
-# better than a bad job, and a job that comes back is reactivated by the next
-# run that finds it.
+# Rule: a job the scrape did not find is deactivated -- no job is better than
+# a bad job, and a job that comes back is reactivated by the next run that
+# finds it -- but only where we actually saw the company's whole list.
 #
-# The batch speaks for every company of the run's company type (company_type
-# or extra_company_types), whatever its listing_status, plus any company with
-# rows in staging. So:
-#   * a company that returned 0 jobs has all its active jobs deactivated
-#     (before: never checked, so they stayed active forever);
-#   * a company not being scraped (needs_review, inactive, ...) has its
-#     active jobs deactivated, because nothing verifies them;
-#   * a company whose fetch FAILED this run (rate-limited, timed out,
-#     unreachable, browser crashed -- scrape_company_status.failed for this
-#     run_id, written by the scraper) is skipped: we couldn't look, so we
-#     don't close anything;
-#   * there is no "protected" partial-scrape exception any more. Before, a
-#     company that returned under half its active jobs had none closed; that
-#     let URL-churn duplicates (Synergy's ?_=<timestamp>) pile up for good.
-#     "sharp_drop" still flags those companies in /review, for information.
+# Links are matched after job_url_norm_v1() on both sides (tracking and
+# cache-buster parameters removed), so a live row stored before the scraper
+# normalised links ("...?_=1702...") still matches its scrape.
 #
-# %s placeholders: the run's company-type values twice, then the run id
-# (see _type_values).
+# Companies of the run's type (company_type or extra_company_types), plus any
+# company with rows in staging, are in scope only when:
+#   * this run read their whole list: scrape_company_status.stage is one of
+#     CLOSABLE_STAGES -- or
+#   * they aren't scraped by design (listing_status needs_review, inactive,
+#     ...) and so have no outcome row: nothing verifies their jobs, so they
+#     close.
+# An active company with any other outcome -- a failed fetch, a partial list,
+# "no careers page found", or no outcome row at all -- keeps its jobs.
+#
+# A company in scope is "protected" (held: nothing closed, flagged in
+# /review) when it lost at least HOLD_MIN_GONE jobs and under half of its
+# active jobs were seen. "sharp_drop" still flags big drops for information.
+#
+# Named parameters: see _params().
 COMPANY_STATS_CTE = """
 WITH seen AS (
-    SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL
+    SELECT DISTINCT company_id, job_url_norm_v1(source_url) AS url
+    FROM jobs_staging WHERE source_url IS NOT NULL
+), outcome AS (
+    SELECT company_id, stage FROM scrape_company_status WHERE run_id = %(run_id)s
 ), scope AS (
-    SELECT id AS company_id FROM companies
-    WHERE (company_type = ANY(%s::text[]) OR extra_company_types && %s::text[])
-      AND id NOT IN (SELECT company_id FROM scrape_company_status WHERE failed AND run_id = %s)
-    UNION
-    SELECT company_id FROM seen
+    SELECT c.id AS company_id FROM companies c
+    LEFT JOIN outcome o ON o.company_id = c.id
+    WHERE (c.company_type = ANY(%(types)s::text[]) OR c.extra_company_types && %(types)s::text[]
+           OR c.id IN (SELECT company_id FROM seen))
+      AND (o.stage = ANY(%(closable)s::text[])
+           OR (o.company_id IS NULL AND coalesce(c.listing_status, 'active') <> 'active'))
 ), cstat AS (
     SELECT j.company_id,
            count(*) AS active,
            count(*) FILTER (WHERE s.company_id IS NULL) AS gone,
            count(*) FILTER (WHERE s.company_id IS NOT NULL) AS seen_now
     FROM jobs j
-    LEFT JOIN seen s ON s.company_id = j.company_id AND s.source_url = j.source_url
+    LEFT JOIN seen s ON s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url)
     WHERE j.is_active AND j.company_id IN (SELECT company_id FROM scope)
     GROUP BY j.company_id
 ), cflag AS (
-    SELECT *, false AS protected,
+    SELECT *,
+           (gone >= %(hold_min)s AND seen_now * 2 < active
+            AND company_id IN (SELECT company_id FROM outcome)) AS protected,
            (gone >= 10 AND gone * 2 >= active) AS sharp_drop
     FROM cstat
 )
@@ -390,23 +437,40 @@ WITH seen AS (
 GONE_JOBS_SQL = COMPANY_STATS_CTE + """
 SELECT j.id, j.company_id, j.title, j.source_url
 FROM jobs j JOIN cflag c ON c.company_id = j.company_id
-WHERE j.is_active
-  AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.company_id = j.company_id AND s.source_url = j.source_url)
+WHERE j.is_active AND NOT c.protected
+  AND NOT EXISTS (SELECT 1 FROM seen s
+                  WHERE s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url))
+"""
+
+# Live rows that are the same job as another live row of the company (same
+# link once normalised) -- Synergy's ~5,500 "?_=<timestamp>" copies. One row
+# per job stays: preferably one whose link is already clean, then the newest.
+# Only for companies in scope (we read their list this run).
+DUPLICATES_SQL = COMPANY_STATS_CTE + """
+SELECT d.id, d.company_id, d.title, d.source_url FROM (
+    SELECT j.id, j.company_id, j.title, j.source_url,
+           row_number() OVER (PARTITION BY j.company_id, job_url_norm_v1(j.source_url)
+                              ORDER BY (j.source_url = job_url_norm_v1(j.source_url)) DESC, j.id DESC) AS rn
+    FROM jobs j
+    WHERE j.is_active AND j.source_url IS NOT NULL
+      AND j.company_id IN (SELECT company_id FROM scope)
+) d WHERE d.rn > 1
 """
 
 
-def _type_values(run):
-    """Parameters for COMPANY_STATS_CTE: the companies.company_type values a
-    run covers, as the scraper selects them (agent/company_source.py's
-    company_type_db_values: 'midsize' and 'midmarket' are the same list),
-    twice, then the run id whose scrape_company_status rows apply. No run ->
-    no type scope."""
+def _params(run):
+    """Named parameters for COMPANY_STATS_CTE: the companies.company_type
+    values a run covers, as the scraper selects them (agent/company_source.py's
+    company_type_db_values: 'midsize' and 'midmarket' are the same list), the
+    run id whose scrape_company_status rows apply, the closable stages and the
+    hold threshold. No run -> no type scope."""
     ctype = (run or {}).get("company_type") or ""
     if ctype in ("midsize", "midmarket"):
         vals = ["midmarket", "midsize"]
     else:
         vals = [ctype] if ctype else []
-    return [vals, vals, (run or {}).get("id") or 0]
+    return {"types": vals, "run_id": (run or {}).get("id") or 0,
+            "closable": list(CLOSABLE_STAGES), "hold_min": HOLD_MIN_GONE}
 
 
 def _fetch_health(cur, run_id):
@@ -430,13 +494,22 @@ def _manual_removal_filter(cur):
     return "".join(" AND " + c for c in clauses)
 
 
-# Inactive jobs that are listed again (used as "FROM <this>" in an UPDATE and
-# as "FROM jobs j, <this>" in the preview count).
-REACTIVATE_WHERE = """
-(SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL) s
-WHERE j.company_id = s.company_id AND j.source_url = s.source_url AND NOT j.is_active
-  AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''
-"""
+# Inactive jobs that are listed again: one row per job (company + normalised
+# link), the newest, and only when no live row of that job exists -- with
+# normalised matching, Synergy's thousands of old "?_=" copies all match one
+# link, and only one of them may come back. `filt` is _manual_removal_filter().
+def _reactivate_ids_sql(filt):
+    return """
+    SELECT DISTINCT ON (j.company_id, s.url) j.id
+    FROM jobs j
+    JOIN (SELECT DISTINCT company_id, job_url_norm_v1(source_url) AS url
+          FROM jobs_staging WHERE source_url IS NOT NULL) s
+      ON s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url)
+    WHERE NOT j.is_active AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''""" + filt + """
+      AND NOT EXISTS (SELECT 1 FROM jobs a WHERE a.is_active AND a.company_id = j.company_id
+                      AND job_url_norm_v1(a.source_url) = s.url)
+    ORDER BY j.company_id, s.url, j.id DESC
+    """
 
 
 def _latest_run(cur, for_update=False):
@@ -467,12 +540,23 @@ def review_summary():
     rejected = cur.fetchall()
 
     filt = _manual_removal_filter(cur)
-    cur.execute("SELECT count(*) AS n FROM jobs j, " + REACTIVATE_WHERE + filt)
+    cur.execute("SELECT count(*) AS n FROM (" + _reactivate_ids_sql(filt) + ") r")
     reactivate = cur.fetchone()["n"]
-    types = _type_values(run)
-    health = _fetch_health(cur, types[-1])
-    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g", types)
+    params = _params(run)
+    health = _fetch_health(cur, params["run_id"])
+    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g", params)
     deactivate = cur.fetchone()["n"]
+    cur.execute("SELECT count(*) AS n FROM (" + DUPLICATES_SQL + ") d", params)
+    duplicates = cur.fetchone()["n"]
+    # Live jobs of the run's type at companies this run couldn't vouch for
+    # (failed, partial, no careers page found, ...): kept, not verified.
+    cur.execute(COMPANY_STATS_CTE + """
+        SELECT count(*) AS jobs, count(DISTINCT j.company_id) AS companies
+        FROM jobs j JOIN companies c ON c.id = j.company_id
+        WHERE j.is_active
+          AND (c.company_type = ANY(%(types)s::text[]) OR c.extra_company_types && %(types)s::text[])
+          AND j.company_id NOT IN (SELECT company_id FROM scope)""", params)
+    kept = cur.fetchone()
 
     cur.execute(
         COMPANY_STATS_CTE + """
@@ -488,14 +572,18 @@ def review_summary():
                coalesce(st.new_jobs, 0) AS new_jobs, coalesce(st.still_listed, 0) AS still_listed,
                coalesce(st.rejected, 0) AS rejected,
                coalesce(c.active, 0) AS active_now,
-               coalesce(c.gone, 0) AS would_deactivate,
-               coalesce(c.gone, 0) AS gone, false AS protected,
+               CASE WHEN coalesce(c.protected, false) THEN 0 ELSE coalesce(c.gone, 0) END
+                   AS would_deactivate,
+               coalesce(c.gone, 0) AS gone, coalesce(c.protected, false) AS protected,
                coalesce(c.sharp_drop, false) AS sharp_drop,
-               (st.company_id IS NULL) AS returned_nothing
+               (st.company_id IS NULL) AS returned_nothing,
+               o.stage AS scrape_outcome
         FROM cflag c FULL JOIN staged st ON st.company_id = c.company_id
         JOIN companies co ON co.id = coalesce(st.company_id, c.company_id)
-        ORDER BY coalesce(c.sharp_drop, false) DESC, would_deactivate DESC, new_jobs DESC
-        LIMIT 1000""", types)
+        LEFT JOIN outcome o ON o.company_id = co.id
+        ORDER BY coalesce(c.protected, false) DESC, coalesce(c.sharp_drop, false) DESC,
+                 would_deactivate DESC, new_jobs DESC
+        LIMIT 1000""", params)
     companies = cur.fetchall()
     cur.connection.commit()
 
@@ -508,7 +596,10 @@ def review_summary():
             "promote_new_jobs": counts["ready"],
             "reactivate_returning_jobs": reactivate,
             "deactivate_gone_jobs": deactivate,
-            "protected_companies": 0,   # the partial-scrape exception was removed 2026-12-14
+            "deactivate_duplicate_jobs": duplicates,
+            "protected_companies": sum(1 for c in companies if c["protected"]),
+            "unverified_jobs_kept": kept["jobs"],
+            "unverified_companies": kept["companies"],
             "companies_checked": health["checked"],
             "failed_fetches": health["failed"],
             "sharp_drop_companies": sum(1 for c in companies if c["sharp_drop"]),
@@ -578,7 +669,8 @@ def approve_all():
 
             limit = float(os.environ.get("AUTO_PROMOTE_MAX_GONE_SHARE") or 0.4)
             cur.execute(COMPANY_STATS_CTE + " SELECT coalesce(sum(active), 0)::bigint AS active, "
-                        "coalesce(sum(gone), 0)::bigint AS gone FROM cflag", _type_values(run))
+                        "coalesce(sum(gone) FILTER (WHERE NOT protected), 0)::bigint AS gone FROM cflag",
+                        _params(run))
             share = cur.fetchone()
             if share["active"] and share["gone"] > limit * share["active"]:
                 cur.connection.rollback()
@@ -588,15 +680,28 @@ def approve_all():
                                 "would_deactivate": share["gone"], "active": share["active"]}), 409
 
         filt = _manual_removal_filter(cur)
-        cur.execute("UPDATE jobs j SET is_active = TRUE, scraped_at = now() FROM " + REACTIVATE_WHERE + filt)
+        cur.execute("UPDATE jobs SET is_active = TRUE, scraped_at = now() WHERE id IN ("
+                    + _reactivate_ids_sql(filt) + ")")
         reactivated = cur.rowcount
 
+        params = _params(run)
+        # Duplicates first (the same job twice, old "?_=" links), then jobs
+        # the scrape no longer lists. Both logged in jobs_gone_log with why.
         cur.execute(
-            "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id) "
-            "SELECT g.id, g.company_id, g.title, g.source_url, %s FROM (" + GONE_JOBS_SQL + ") g",
-            [run_id] + _type_values(run))
+            "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id, reason) "
+            "SELECT d.id, d.company_id, d.title, d.source_url, %(run_id)s, 'duplicate_link' "
+            "FROM (" + DUPLICATES_SQL + ") d", params)
         cur.execute("UPDATE jobs SET is_active = FALSE WHERE is_active AND id IN "
-                    "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s)", (run_id,))
+                    "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s AND reason = 'duplicate_link')",
+                    (run_id,))
+        duplicates = cur.rowcount
+        cur.execute(
+            "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id, reason) "
+            "SELECT g.id, g.company_id, g.title, g.source_url, %(run_id)s, 'not_listed' "
+            "FROM (" + GONE_JOBS_SQL + ") g", params)
+        cur.execute("UPDATE jobs SET is_active = FALSE WHERE is_active AND id IN "
+                    "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s AND reason = 'not_listed')",
+                    (run_id,))
         deactivated = cur.rowcount
 
         cur.execute(
@@ -619,6 +724,7 @@ def approve_all():
             "promoted": promoted,
             "reactivated": reactivated,
             "deactivated": deactivated,
+            "duplicates_closed": duplicates,
             "staging_rows_deleted": cleared,
             "active_jobs_total": active_total,
             "active_jobs_without_description": no_description,

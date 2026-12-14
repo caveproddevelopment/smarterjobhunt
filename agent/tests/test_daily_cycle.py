@@ -92,10 +92,14 @@ def test_full_cycle_stops_at_awaiting_approval(db, monkeypatch):
     cur.execute("INSERT INTO companies (name, company_type) VALUES ('X', 'healthcare')")
     cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
                 "SELECT id, 'Old', 'a/live', 'x' FROM companies WHERE name='A'")
+    # Stored before links were normalised; scraped again without the "?_=".
+    cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
+                "SELECT id, 'Old', 'a/apploi?_=1702500000123', 'x' FROM companies WHERE name='A'")
     conn.commit()
     calls = []
     monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {
-        1: [("A", "a/live", None), ("A", "a/new", None), ("A", "a/new", None), ("A", "a/menu", None)],
+        1: [("A", "a/live", None), ("A", "a/new", None), ("A", "a/new", None), ("A", "a/menu", None),
+            ("A", "a/apploi", None)],
         2: [("B", "b/1", None)],                     # B recovered on the 2nd scrape
         3: [("C", "c/nodesc", None)],                # C on the 3rd, but no description
     }))
@@ -118,11 +122,12 @@ def test_full_cycle_stops_at_awaiting_approval(db, monkeypatch):
     cur.execute("SELECT source_url, review_status, reject_reason FROM jobs_staging ORDER BY id")
     rows = cur.fetchall()
     assert ("a/live", "rejected", "already in jobs") in rows
+    assert ("a/apploi", "rejected", "already in jobs") in rows
     assert ("c/nodesc", "rejected", "no description after backfill") in rows
     assert sum(1 for r in rows if r[0] == "a/new" and r[1] == "approved") == 1
     # live site untouched
     cur.execute("SELECT count(*) FROM jobs")
-    assert cur.fetchone()[0] == 1
+    assert cur.fetchone()[0] == 2
 
 
 def test_nothing_starts_while_a_batch_waits_for_approval(db, monkeypatch):

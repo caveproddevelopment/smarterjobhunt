@@ -51,7 +51,7 @@ def _statuses(cur, run_id, ok=0, failed=0):
 def _scenario(client, cur):
     """Run type creative_jobs.
     Acme: 1 still listed, 1 gone, 1 returning, 1 new.
-    Big: 20 active, only 2 seen now -> 18 deactivated (no partial-scrape exception).
+    Big: 20 active, only 2 seen now -> 18 deactivated (under HOLD_MIN_GONE, not held).
     Silent (creative_jobs, returned nothing): its 1 job is deactivated.
     Extra (fortune500 + creative_jobs extra type, returned nothing): deactivated.
     OtherType (fortune500 only, not in staging): untouched."""
@@ -67,10 +67,22 @@ def _scenario(client, cur):
         _job(cur, big, f"b/{i}")
     _stage(cur, big, "b/0", "rejected", "already in jobs")
     _stage(cur, big, "b/1", "rejected", "already in jobs")
-    silent = _job(cur, _company(cur, "Silent", "creative_jobs"), "s/1")
-    extra = _job(cur, _company(cur, "Extra", "fortune500", ["creative_jobs"]), "e/1")
+    silent_co = _company(cur, "Silent", "creative_jobs")
+    silent = _job(cur, silent_co, "s/1")
+    extra_co = _company(cur, "Extra", "fortune500", ["creative_jobs"])
+    extra = _job(cur, extra_co, "e/1")
     untouched = _job(cur, _company(cur, "OtherType", "fortune500"), "o/1")
-    return gone, back, untouched, silent, extra, _run(client, cur)
+    run_id = _run(client, cur)
+    # The scraper read every list in full (Silent and Extra: board empty).
+    for cid, stage in ((acme, "ok_career_scrape"), (big, "ok_ats_api"),
+                       (silent_co, "ats_api_empty_board"), (extra_co, "ats_api_empty_board")):
+        _outcome(cur, run_id, cid, stage)
+    return gone, back, untouched, silent, extra, run_id
+
+
+def _outcome(cur, run_id, cid, stage, failed=False):
+    cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) "
+                "VALUES (%s, %s, %s, %s)", (run_id, cid, stage, failed))
 
 
 def test_review_previews_without_changing_anything(setup):
@@ -82,8 +94,10 @@ def test_review_previews_without_changing_anything(setup):
     assert body["can_approve"] is True
     assert body["run"]["id"] == run_id
     assert body["live_changes"] == {"promote_new_jobs": 1, "reactivate_returning_jobs": 1,
-                                    "deactivate_gone_jobs": 21, "protected_companies": 0,
-                                    "sharp_drop_companies": 1, "companies_checked": 0,
+                                    "deactivate_gone_jobs": 21, "deactivate_duplicate_jobs": 0,
+                                    "protected_companies": 0, "unverified_jobs_kept": 0,
+                                    "unverified_companies": 0,
+                                    "sharp_drop_companies": 1, "companies_checked": 4,
                                     "failed_fetches": 0}
     by_name = {c["name"]: c for c in body["companies"]}
     assert by_name["Big"]["sharp_drop"] is True and by_name["Big"]["would_deactivate"] == 18
@@ -171,7 +185,7 @@ def test_auto_promote_stops_when_most_of_the_segment_would_vanish(setup):
     client, conn = setup
     cur = conn.cursor()
     gone, back, untouched, silent, extra, run_id = _scenario(client, cur)  # 21 of 25 in scope
-    _statuses(cur, run_id, ok=10)          # the scrape itself worked
+    _statuses(cur, run_id, ok=10)          # the scrape itself worked (scenario's 4 + 10 more)
     resp = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "auto"})
     assert resp.status_code == 409 and resp.get_json()["would_deactivate"] == 21
@@ -316,3 +330,100 @@ def test_status_table_migrates_from_one_row_per_company(setup):
                    ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
                    WHERE c.conrelid = 'scrape_company_status'::regclass AND c.contype = 'p'""")
     assert sorted(r[0] for r in cur.fetchall()) == ["company_id", "run_id"]
+
+
+# ---- run 27 fixes (2026-12-14) ---------------------------------------------
+
+def test_links_match_after_normalising_and_duplicates_close(setup):
+    """Synergy: live rows stored with ?_=<timestamp>, scraped again without it.
+    They are still listed (not gone); the extra copies of one job close as
+    duplicates; only one inactive copy comes back."""
+    client, conn = setup
+    cur = conn.cursor()
+    syn = _company(cur, "Synergy", "creative_jobs")
+    keep = _job(cur, syn, "https://apploi.com/view/1")                # clean link
+    dup1 = _job(cur, syn, "https://apploi.com/view/1?_=1702500000123")
+    dup2 = _job(cur, syn, "https://apploi.com/view/1?_=17&utm_source=x")
+    _job(cur, syn, "https://apploi.com/view/2?_=1702500000999", active=False)
+    newest2 = _job(cur, syn, "https://apploi.com/view/2?_=1702500000555", active=False)
+    _stage(cur, syn, "https://apploi.com/view/1", "rejected", "already in jobs")
+    _stage(cur, syn, "https://apploi.com/view/2", "rejected", "no description after backfill")
+    run_id = _run(client, cur)
+    _outcome(cur, run_id, syn, "ok_career_scrape")
+
+    live = client.get("/api/admin/staging/review", headers=H).get_json()["live_changes"]
+    assert (live["deactivate_gone_jobs"], live["deactivate_duplicate_jobs"],
+            live["reactivate_returning_jobs"]) == (0, 2, 1)
+
+    body = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "tester"}).get_json()
+    assert (body["deactivated"], body["duplicates_closed"], body["reactivated"]) == (0, 2, 1)
+    cur.execute("SELECT id FROM jobs WHERE company_id = %s AND is_active ORDER BY id", (syn,))
+    assert [r[0] for r in cur.fetchall()] == [keep, newest2]   # newest copy of job 2 returns
+    cur.execute("SELECT reason, count(*) FROM jobs_gone_log WHERE run_id = %s GROUP BY 1", (run_id,))
+    assert dict(cur.fetchall()) == {"duplicate_link": 2}
+    cur.execute("SELECT count(*) FROM jobs WHERE id IN (%s, %s) AND NOT is_active", (dup1, dup2))
+    assert cur.fetchone()[0] == 2
+
+
+def test_only_a_fully_read_list_closes_jobs(setup):
+    """Partial lists, 'no careers page found' and a missing outcome row keep
+    their jobs. A company not scraped by design (needs_review) still closes."""
+    client, conn = setup
+    cur = conn.cursor()
+    kept = {}
+    for name, stage in (("Partial", "ok_career_scrape_partial"), ("WdPartial", "ok_ats_api_partial"),
+                        ("NoPage", "no_careers_url_found"), ("Filtered", "scrape_all_links_filtered_out"),
+                        ("Invalid", "scrape_invalid_page"), ("AtsNot", "ats_detected_not_scraped"),
+                        ("NoRow", None)):
+        cid = _company(cur, name, "creative_jobs")
+        kept[name] = _job(cur, cid, f"{name}/1")
+        kept[name + "2"] = cid
+    review = _company(cur, "Review", "creative_jobs")
+    cur.execute("UPDATE companies SET listing_status = 'needs_review' WHERE id = %s", (review,))
+    closed = _job(cur, review, "r/1")
+    run_id = _run(client, cur)
+    for name, stage in (("Partial", "ok_career_scrape_partial"), ("WdPartial", "ok_ats_api_partial"),
+                        ("NoPage", "no_careers_url_found"), ("Filtered", "scrape_all_links_filtered_out"),
+                        ("Invalid", "scrape_invalid_page"), ("AtsNot", "ats_detected_not_scraped")):
+        _outcome(cur, run_id, kept[name + "2"], stage)
+
+    live = client.get("/api/admin/staging/review", headers=H).get_json()["live_changes"]
+    assert live["deactivate_gone_jobs"] == 1
+    assert (live["unverified_jobs_kept"], live["unverified_companies"]) == (7, 7)
+    body = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "tester"}).get_json()
+    assert body["deactivated"] == 1
+    cur.execute("SELECT id FROM jobs WHERE NOT is_active")
+    assert [r[0] for r in cur.fetchall()] == [closed]
+
+
+def test_a_list_cut_short_is_held(setup):
+    """Run 27: Workday stopped at 120 of 687. A company we read that lost 50+
+    jobs with under half seen keeps them all, flagged as protected."""
+    client, conn = setup
+    cur = conn.cursor()
+    bd = _company(cur, "BD", "creative_jobs")
+    for i in range(200):
+        _job(cur, bd, f"bd/{i}")
+    for i in range(60):
+        _stage(cur, bd, f"bd/{i}", "rejected", "already in jobs")
+    shrank = _company(cur, "Shrank", "creative_jobs")     # 60 of 100 seen: real turnover, closes
+    for i in range(100):
+        _job(cur, shrank, f"sh/{i}")
+    for i in range(60):
+        _stage(cur, shrank, f"sh/{i}", "rejected", "already in jobs")
+    run_id = _run(client, cur)
+    _outcome(cur, run_id, bd, "ok_ats_api")
+    _outcome(cur, run_id, shrank, "ok_career_scrape")
+
+    body = client.get("/api/admin/staging/review", headers=H).get_json()
+    by_name = {c["name"]: c for c in body["companies"]}
+    assert by_name["BD"]["protected"] is True and by_name["BD"]["would_deactivate"] == 0
+    assert by_name["Shrank"]["protected"] is False and by_name["Shrank"]["would_deactivate"] == 40
+    assert body["live_changes"]["protected_companies"] == 1
+    res = client.post("/api/admin/staging/approve-all", headers=H,
+                      json={"run_id": run_id, "approved_by": "tester"}).get_json()
+    assert res["deactivated"] == 40
+    cur.execute("SELECT count(*) FROM jobs WHERE company_id = %s AND is_active", (bd,))
+    assert cur.fetchone()[0] == 200

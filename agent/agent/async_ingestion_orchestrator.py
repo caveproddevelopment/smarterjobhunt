@@ -665,9 +665,9 @@ async def run(
                 # Counted by outcome, not by path: a company whose ATS API
                 # answered with 0 jobs is a failure, not an "ATS API hit".
                 stage = row.get("stage", "")
-                if stage == "ok_ats_api":
+                if stage.startswith("ok_ats_api"):
                     state["ats_hit_count"] += 1
-                elif stage == "ok_career_scrape":
+                elif stage.startswith("ok_career_scrape"):
                     state["scraped_count"] += 1
                 elif path_taken == "timeout":
                     state["timed_out_count"] += 1
@@ -761,6 +761,8 @@ def _extract_domain(url: str) -> str:
 
 # Text in a browser-discovery outcome that means the browser itself broke
 # (as opposed to the website refusing the connection).
+PARTIAL_PAGINATION_STOPS = ("page_limit_", "time_budget_", "click_failed")
+
 BROWSER_BROKE_MARKERS = (
     "Executable doesn't exist", "BrowserType.launch", "playwright not installed",
     "Target closed", "has been closed", "browser has disconnected", "Connection closed",
@@ -832,6 +834,10 @@ def _classify_outcome(path: str, jobs_found: int, err: Optional[str], d: dict) -
 
     if path == "ats_api":
         if jobs_found > 0:
+            if fetch.get("truncated"):
+                # Jobs are kept and new ones promoted, but the list is
+                # incomplete, so the backend closes nothing at this company.
+                return finish("ok_ats_api_partial", f"{ats} truncated={fetch['truncated']} {rv_note}".strip())
             return finish("ok_ats_api", f"{ats} {rv_note}".strip())
         status = fetch.get("fetch_status")
         tok = f"{ats}/{(d.get('ats') or {}).get('token')}"
@@ -849,6 +855,14 @@ def _classify_outcome(path: str, jobs_found: int, err: Optional[str], d: dict) -
             if scrape.get("outcome") == "hard_timeout":
                 partial = f" partial: hard timeout, kept {scrape.get('partial_jobs_kept')} link(s)"
             json_note = " via_json_capture" if scrape.get("used_json_capture") else ""
+            # Paging that stopped at a limit (page cap, time budget, a pager
+            # click that failed) or a hard timeout means we didn't see the
+            # whole list (run 27: companies stuck at exactly 50 or 1,700).
+            stopped = str((scrape.get("pagination") or {}).get("stopped") or "")
+            if not partial and stopped.startswith(PARTIAL_PAGINATION_STOPS):
+                partial = f" partial: pagination stopped ({stopped[:80]})"
+            if partial:
+                return finish("ok_career_scrape_partial", f"{rv_note}{partial}{json_note}".strip())
             return finish("ok_career_scrape", f"{rv_note}{partial}{json_note}".strip())
         outcome = scrape.get("outcome", "")
         if outcome == "invalid_page":
