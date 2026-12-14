@@ -299,3 +299,46 @@ def test_normalize_strips_tracking_keeps_job_ids():
 def test_normalize_leaves_untouched_links_exactly_as_they_were():
     for u in ["https://x.com/careers/#/job/77?ref=a", "https://x.com/a?b=1&c=2", "", "https://x.com/job/1/"]:
         assert normalize_job_url(u) == u
+
+
+# ---- Workday 429 handling (2026-12-14) -------------------------------------
+from unittest import mock
+from agent import ats_api
+
+
+class _WdResp:
+    def __init__(self, code, payload=None, headers=None):
+        self.status_code, self._p, self.headers = code, payload or {}, headers or {}
+
+    def json(self):
+        return self._p
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+            raise requests.HTTPError(f"{self.status_code}", response=self)
+
+
+def test_workday_retries_same_page_after_429():
+    page = {"total": 1, "jobPostings": [{"title": "Nurse", "externalPath": "/job/x/1"}]}
+    calls = [_WdResp(429, headers={"Retry-After": "1"}), _WdResp(200, page)]
+    with mock.patch.object(ats_api.requests, "post", side_effect=calls) as post, \
+         mock.patch.object(ats_api.time, "sleep"):
+        jobs = ats_api.fetch_jobs("workday", "jj.wd5.myworkdayjobs.com|jj|JJ", False)
+    assert [j["title"] for j in jobs] == ["Nurse"]
+    assert post.call_count == 2
+    assert all(c.kwargs["json"]["offset"] == 0 for c in post.call_args_list)
+
+
+def test_workday_gives_up_as_a_429_failure():
+    diag = {}
+    with mock.patch.object(ats_api.requests, "post", return_value=_WdResp(429)), \
+         mock.patch.object(ats_api.time, "sleep"):
+        assert ats_api.fetch_jobs("workday", "a.wd1.myworkdayjobs.com|a|A", False, diag) == []
+    assert diag["fetch_status"] == 429
+
+
+def test_fetch_failure_stages():
+    import run_ingestion_db_async as r
+    assert r.is_fetch_failure("ats_api_rate_limited") and r.is_fetch_failure("timeout_in_scrape")
+    assert not r.is_fetch_failure("ats_api_empty_board") and not r.is_fetch_failure("ok_ats_api")

@@ -226,6 +226,12 @@ class Cycle:
         return n
 
     def start(self):
+        # Fresh per-company outcomes for this run (same table as STATUS_DDL in
+        # run_ingestion_db_async.py; the backend reads it at approve-all).
+        self.cur.execute("""CREATE TABLE IF NOT EXISTS scrape_company_status (
+            company_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, failed BOOLEAN NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+        self.cur.execute("DELETE FROM scrape_company_status")
         self.cur.execute("INSERT INTO pipeline_runs (company_type, status, step, plan_date, plan_slot) "
                          "VALUES (%s, 'running', 'scrape_1', %s, %s) RETURNING id",
                          (self.type, self.plan_date, self.plan_slot))

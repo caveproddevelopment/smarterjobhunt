@@ -413,6 +413,32 @@ def _fetch_smartrecruiters(token: str, fetch_descriptions: bool = True, fetch_de
 
 WORKDAY_PAGE_SIZE = 20   # the cxs API rejects larger pages
 
+# Workday throttling (2026-12-14). Every Workday board sits behind Workday's
+# own servers, which rate-limit us across tenants: 39 of 69 healthcare
+# Workday companies came back HTTP 429 in one run, recorded as "0 jobs".
+# So: at most WORKDAY_MAX_CONCURRENT requests at a time across the whole
+# scrape, a short pause after each one, and on 429 wait (Retry-After if
+# given) and retry the SAME page instead of starting the board over.
+WORKDAY_MAX_CONCURRENT = 2
+WORKDAY_PAUSE_SECONDS = 0.4
+WORKDAY_429_WAITS = (5, 10, 20, 40)      # seconds; then give up (stays a 429 failure)
+_WORKDAY_SLOTS = threading.BoundedSemaphore(WORKDAY_MAX_CONCURRENT)
+
+
+def _workday_post(url: str, body: dict, hdrs: dict):
+    for wait in (*WORKDAY_429_WAITS, None):
+        with _WORKDAY_SLOTS:
+            r = requests.post(url, json=body, headers=hdrs, timeout=15)
+            time.sleep(WORKDAY_PAUSE_SECONDS)
+        if r.status_code != 429 or wait is None:
+            r.raise_for_status()
+            return r
+        try:
+            wait = max(wait, min(int(r.headers.get("Retry-After", "")), 60))
+        except ValueError:
+            pass
+        time.sleep(wait)
+
 
 def _fetch_workday(token: str, fetch_descriptions: bool = True, fetch_details: bool = False) -> list[dict]:
     """Workday's candidate-site JSON API (the same calls the careers page
@@ -425,10 +451,8 @@ def _fetch_workday(token: str, fetch_descriptions: bool = True, fetch_details: b
     hdrs = {**HEADERS, "Content-Type": "application/json"}
     postings, offset, total = [], 0, None
     while len(postings) < MAX_JOBS_PER_COMPANY:
-        r = requests.post(f"{api}/jobs", json={"appliedFacets": {}, "limit": WORKDAY_PAGE_SIZE,
-                                               "offset": offset, "searchText": ""},
-                          headers=hdrs, timeout=15)
-        r.raise_for_status()
+        r = _workday_post(f"{api}/jobs", {"appliedFacets": {}, "limit": WORKDAY_PAGE_SIZE,
+                                          "offset": offset, "searchText": ""}, hdrs)
         data = r.json()
         page = data.get("jobPostings", []) or []
         if total is None:

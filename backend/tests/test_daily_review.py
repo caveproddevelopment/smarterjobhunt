@@ -133,6 +133,29 @@ def test_approve_refused_while_running_or_wrong_run(setup):
     assert cur.fetchone()[0] == 0
 
 
+def test_company_whose_fetch_failed_keeps_its_jobs(setup):
+    """Rate-limited / timed out = we couldn't look, so nothing is closed.
+    Reached and returned nothing = its jobs are closed."""
+    client, conn = setup
+    cur = conn.cursor()
+    acme = _company(cur, "Acme", "creative_jobs")
+    _job(cur, acme, "a/1")
+    _stage(cur, acme, "a/1", "rejected", "already in jobs")
+    limited = _company(cur, "Limited", "creative_jobs")
+    kept = _job(cur, limited, "l/1")
+    empty = _company(cur, "Empty", "creative_jobs")
+    closed = _job(cur, empty, "e/1")
+    run_id = _run(client, cur)
+    cur.execute("INSERT INTO scrape_company_status (company_id, stage, failed) VALUES "
+                "(%s, 'ats_api_rate_limited', true), (%s, 'ats_api_empty_board', false)",
+                (limited, empty))
+    body = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "tester"}).get_json()
+    assert body["deactivated"] == 1
+    cur.execute("SELECT id, is_active FROM jobs WHERE id IN (%s, %s)", (kept, closed))
+    assert dict(cur.fetchall()) == {kept: True, closed: False}
+
+
 def test_auto_promote_stops_when_most_of_the_segment_would_vanish(setup):
     """Run-level breaker: a broken scrape must not empty a segment on its own."""
     client, conn = setup

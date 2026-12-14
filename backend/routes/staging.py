@@ -307,6 +307,12 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     approved_by   TEXT,
     result        JSONB
 );
+CREATE TABLE IF NOT EXISTS scrape_company_status (
+    company_id  INTEGER PRIMARY KEY,
+    stage       TEXT NOT NULL,
+    failed      BOOLEAN NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS jobs_gone_log (
     job_id      INTEGER NOT NULL,
     company_id  INTEGER NOT NULL,
@@ -331,6 +337,9 @@ CREATE TABLE IF NOT EXISTS jobs_gone_log (
 #     (before: never checked, so they stayed active forever);
 #   * a company not being scraped (needs_review, inactive, ...) has its
 #     active jobs deactivated, because nothing verifies them;
+#   * a company whose fetch FAILED this run (rate-limited, timed out,
+#     unreachable -- scrape_company_status.failed, written by the scraper)
+#     is skipped: we couldn't look, so we don't close anything;
 #   * there is no "protected" partial-scrape exception any more. Before, a
 #     company that returned under half its active jobs had none closed; that
 #     let URL-churn duplicates (Synergy's ?_=<timestamp>) pile up for good.
@@ -342,7 +351,8 @@ WITH seen AS (
     SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL
 ), scope AS (
     SELECT id AS company_id FROM companies
-    WHERE company_type = ANY(%s::text[]) OR extra_company_types && %s::text[]
+    WHERE (company_type = ANY(%s::text[]) OR extra_company_types && %s::text[])
+      AND id NOT IN (SELECT company_id FROM scrape_company_status WHERE failed)
     UNION
     SELECT company_id FROM seen
 ), cstat AS (
