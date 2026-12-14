@@ -35,7 +35,9 @@ CREATE TABLE description_fetch_failures (company_id INTEGER, source_url TEXT, la
 
 @pytest.fixture(autouse=True)
 def no_backend(monkeypatch):
-    """Tests never reach a real backend; auto-promotion stays off unless a test sets a key."""
+    """Tests never reach a real backend; auto-promotion stays off unless a test sets a key.
+    The real-browser start check is skipped unless a test exercises it."""
+    monkeypatch.setattr(D.Cycle, "browser_check", lambda self: None)
     monkeypatch.delenv("ADMIN_API_KEY", raising=False)
     monkeypatch.delenv("AUTO_PROMOTE", raising=False)
     monkeypatch.delenv("BACKEND_URL", raising=False)
@@ -58,12 +60,16 @@ def db():
     admin.close()
 
 
-def fake_tools(conn, calls, scrape_results):
-    """scrape_results[n] = list of (company, url, text) rows scrape n adds."""
+def fake_tools(conn, calls, scrape_results, envs=None):
+    """scrape_results[n] = list of (company, url, text) rows scrape n adds.
+    envs (optional) collects the PIPELINE_RUN_ID each scrape was given."""
     cur = conn.cursor()
+    envs = envs if envs is not None else []
 
-    def call(cmd, cwd=None):
+    def call(cmd, cwd=None, env=None):
         calls.append(cmd[1:])
+        if env is not None:
+            envs.append(env.get("PIPELINE_RUN_ID"))
         if cmd[1] == "run_ingestion_db_async.py":
             n = sum(1 for c in calls if c[0] == "run_ingestion_db_async.py")
             for name, url, text in scrape_results.get(n, []):
@@ -172,7 +178,7 @@ def planned(db, monkeypatch):
     monkeypatch.delenv("FIRST_RUN_AT", raising=False)
     calls = []
 
-    def call(cmd, cwd=None):
+    def call(cmd, cwd=None, env=None):
         calls.append(cmd[1:])
         c = conn.cursor()
         if cmd[1] == "run_ingestion_db_async.py" and "--companies-file" not in cmd:
@@ -437,3 +443,82 @@ def test_failed_run_leftovers_are_discarded(db, monkeypatch):
     assert [c[0] for c in backend.calls] == ["discard"]
     cur.execute("SELECT count(*) FROM jobs_staging")
     assert cur.fetchone()[0] == 0
+
+
+# ---- browser check and per-run statuses --------------------------------------
+
+class FakeCompleted:
+    def __init__(self, rc, err=""):
+        self.returncode, self.stderr, self.stdout = rc, err, ""
+
+
+def test_run_fails_before_scraping_when_the_browser_cannot_start(db, monkeypatch):
+    """Run 26: no browser -> most companies 'found nothing' -> 7,677 jobs closed.
+    Now the run stops before the first scrape and nothing is staged."""
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    conn.commit()
+    monkeypatch.undo()                          # use the real browser_check
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    err = ("playwright._impl._errors.Error: BrowserType.launch: Executable doesn't exist at "
+           "/root/.cache/ms-playwright/chromium_headless_shell-1255/chrome-linux/headless_shell")
+    monkeypatch.setattr(D.subprocess, "run", lambda *a, **k: FakeCompleted(1, err))
+    calls = []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {1: [("A", "a/1", None)]}))
+    with pytest.raises(RuntimeError, match="browser check failed"):
+        D.main(["--company-type", "funded", "--database-url", url])
+    assert calls == []                          # nothing scraped
+    c = conn.cursor()
+    c.execute("SELECT status, note FROM pipeline_runs")
+    status, note = c.fetchone()
+    conn.commit()
+    assert status == "failed" and "Executable doesn't exist" in note
+    c.execute("SELECT count(*) FROM jobs_staging")
+    assert c.fetchone()[0] == 0
+
+
+def test_browser_check_passes_when_chromium_starts(db, monkeypatch):
+    url, conn = db
+    monkeypatch.undo()
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["code"] = cmd[2]
+        return FakeCompleted(0)
+    monkeypatch.setattr(D.subprocess, "run", fake_run)
+    cycle = D.Cycle.__new__(D.Cycle)
+    cycle.browser_check()
+    assert "chromium.launch" in seen["code"]
+
+
+def test_each_scrape_is_told_its_run_id(db, monkeypatch):
+    url, conn = db
+    conn.cursor().execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded'), ('B', 'funded')")
+    conn.commit()
+    calls, envs = [], []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {1: [("A", "a/1", None)]}, envs))
+    D.main(["--company-type", "funded", "--database-url", url])
+    c = conn.cursor()
+    c.execute("SELECT id FROM pipeline_runs")
+    run_id = c.fetchone()[0]
+    conn.commit()
+    assert envs and set(envs) == {str(run_id)}
+
+
+def test_scraper_saves_statuses_per_run_and_upgrades_the_old_table(db, monkeypatch):
+    """The first table layout (one row per company, emptied every run) is
+    upgraded in place; each run then keeps its own rows."""
+    import run_ingestion_db_async as R
+    url, conn = db
+    c = conn.cursor()
+    c.execute("INSERT INTO companies (name, company_type) VALUES ('A', 'funded')")
+    c.execute("DROP TABLE IF EXISTS scrape_company_status")
+    c.execute("CREATE TABLE scrape_company_status (company_id INTEGER PRIMARY KEY, stage TEXT NOT NULL, "
+              "failed BOOLEAN NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+    conn.commit()
+    for run_id, stage in (("7", "scrape_browser_error"), ("8", "ok_ats_api"), ("8", "ats_api_empty_board")):
+        monkeypatch.setenv("PIPELINE_RUN_ID", run_id)
+        R._save_status_to_db(conn, [{"company_name": "A", "stage": stage}])
+    c.execute("SELECT run_id, stage, failed FROM scrape_company_status ORDER BY run_id")
+    assert c.fetchall() == [(7, "scrape_browser_error", True), (8, "ats_api_empty_board", False)]
+    conn.commit()
