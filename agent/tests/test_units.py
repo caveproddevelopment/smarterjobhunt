@@ -277,3 +277,25 @@ def test_vendor_marketing_site_is_not_a_job_board():
     assert platform_for_url("https://acciojob.keka.com/careers") == "keka"
     assert platform_for_url("https://wellfound.com/company/acme/jobs") == "wellfound"
     assert platform_for_url("https://job-boards.greenhouse.io/able") == "greenhouse"
+
+
+# ---- url_normalize (2026-12-14) -------------------------------------------
+from agent.url_normalize import normalize_job_url
+
+
+def test_normalize_strips_apploi_cache_buster():
+    a = normalize_job_url("https://apploi.com/view/1037164?_=1702500000123")
+    b = normalize_job_url("https://apploi.com/view/1037164?_=1702599999999")
+    assert a == b == "https://apploi.com/view/1037164"
+
+
+def test_normalize_strips_tracking_keeps_job_ids():
+    assert (normalize_job_url("https://boards.greenhouse.io/x/jobs?gh_jid=123&utm_source=li&gclid=z")
+            == "https://boards.greenhouse.io/x/jobs?gh_jid=123")
+    assert (normalize_job_url("https://x.com/job?jobId=9&_=abc")          # "_" not a timestamp: kept
+            == "https://x.com/job?jobId=9&_=abc")
+
+
+def test_normalize_leaves_untouched_links_exactly_as_they_were():
+    for u in ["https://x.com/careers/#/job/77?ref=a", "https://x.com/a?b=1&c=2", "", "https://x.com/job/1/"]:
+        assert normalize_job_url(u) == u

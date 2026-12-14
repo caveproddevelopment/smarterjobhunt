@@ -23,7 +23,8 @@ ADMIN_KEY = "test-admin-key"
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 DDL = """
-CREATE TABLE companies (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE companies (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+    company_type TEXT, extra_company_types TEXT[] NOT NULL DEFAULT '{}');
 CREATE TABLE jobs (
     id SERIAL PRIMARY KEY, company_id INTEGER NOT NULL REFERENCES companies(id),
     title TEXT NOT NULL, department TEXT, location TEXT,

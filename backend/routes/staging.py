@@ -1,3 +1,5 @@
+import os
+
 from flask import Blueprint, jsonify, request
 from psycopg2.extras import Json as psycopg2_json
 
@@ -316,12 +318,33 @@ CREATE TABLE IF NOT EXISTS jobs_gone_log (
 """
 
 # Which companies' live jobs the batch speaks for, and how many of their
-# active jobs are no longer listed. A company is "protected" (none of its
-# jobs deactivated) when most of its active jobs vanished at once -- that is
-# almost always a partial scrape, not a company that stopped hiring.
+# active jobs are no longer listed.
+#
+# Rule (2026-12-14): a job the scrape did not find is deactivated. No job is
+# better than a bad job, and a job that comes back is reactivated by the next
+# run that finds it.
+#
+# The batch speaks for every company of the run's company type (company_type
+# or extra_company_types), whatever its listing_status, plus any company with
+# rows in staging. So:
+#   * a company that returned 0 jobs has all its active jobs deactivated
+#     (before: never checked, so they stayed active forever);
+#   * a company not being scraped (needs_review, inactive, ...) has its
+#     active jobs deactivated, because nothing verifies them;
+#   * there is no "protected" partial-scrape exception any more. Before, a
+#     company that returned under half its active jobs had none closed; that
+#     let URL-churn duplicates (Synergy's ?_=<timestamp>) pile up for good.
+#     "sharp_drop" still flags those companies in /review, for information.
+#
+# %s placeholders: the run's company-type values, twice (see _type_values).
 COMPANY_STATS_CTE = """
 WITH seen AS (
     SELECT DISTINCT company_id, source_url FROM jobs_staging WHERE source_url IS NOT NULL
+), scope AS (
+    SELECT id AS company_id FROM companies
+    WHERE company_type = ANY(%s::text[]) OR extra_company_types && %s::text[]
+    UNION
+    SELECT company_id FROM seen
 ), cstat AS (
     SELECT j.company_id,
            count(*) AS active,
@@ -329,20 +352,33 @@ WITH seen AS (
            count(*) FILTER (WHERE s.company_id IS NOT NULL) AS seen_now
     FROM jobs j
     LEFT JOIN seen s ON s.company_id = j.company_id AND s.source_url = j.source_url
-    WHERE j.is_active AND j.company_id IN (SELECT company_id FROM seen)
+    WHERE j.is_active AND j.company_id IN (SELECT company_id FROM scope)
     GROUP BY j.company_id
 ), cflag AS (
-    SELECT *, (gone >= 10 AND gone * 2 >= active AND seen_now * 2 < gone) AS protected
+    SELECT *, false AS protected,
+           (gone >= 10 AND gone * 2 >= active) AS sharp_drop
     FROM cstat
 )
 """
 
 GONE_JOBS_SQL = COMPANY_STATS_CTE + """
 SELECT j.id, j.company_id, j.title, j.source_url
-FROM jobs j JOIN cflag c ON c.company_id = j.company_id AND NOT c.protected
+FROM jobs j JOIN cflag c ON c.company_id = j.company_id
 WHERE j.is_active
   AND NOT EXISTS (SELECT 1 FROM seen s WHERE s.company_id = j.company_id AND s.source_url = j.source_url)
 """
+
+
+def _type_values(run):
+    """companies.company_type values a run covers, as the scraper selects them
+    (agent/company_source.py's company_type_db_values: 'midsize' and
+    'midmarket' are the same list). No run -> no type scope."""
+    ctype = (run or {}).get("company_type") or ""
+    if ctype in ("midsize", "midmarket"):
+        vals = ["midmarket", "midsize"]
+    else:
+        vals = [ctype] if ctype else []
+    return [vals, vals]
 
 
 def _manual_removal_filter(cur):
@@ -379,7 +415,7 @@ def _latest_run(cur, for_update=False):
 def review_summary():
     """Everything the admin panel needs to decide on today's batch: the run
     and its step, what approve-all would do to the live site, and a
-    per-company breakdown (sharp drops flagged as protected)."""
+    per-company breakdown (sharp drops flagged, for information only)."""
     cur = get_cursor()
     run = _latest_run(cur)
     cur.connection.commit()
@@ -397,7 +433,8 @@ def review_summary():
     filt = _manual_removal_filter(cur)
     cur.execute("SELECT count(*) AS n FROM jobs j, " + REACTIVATE_WHERE + filt)
     reactivate = cur.fetchone()["n"]
-    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g")
+    types = _type_values(run)
+    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g", types)
     deactivate = cur.fetchone()["n"]
 
     cur.execute(
@@ -410,14 +447,18 @@ def review_summary():
                                     AND coalesce(reject_reason, '') <> 'already in jobs') AS rejected
             FROM jobs_staging GROUP BY company_id
         )
-        SELECT co.id AS company_id, co.name, st.new_jobs, st.still_listed, st.rejected,
+        SELECT co.id AS company_id, co.name,
+               coalesce(st.new_jobs, 0) AS new_jobs, coalesce(st.still_listed, 0) AS still_listed,
+               coalesce(st.rejected, 0) AS rejected,
                coalesce(c.active, 0) AS active_now,
-               CASE WHEN c.protected THEN 0 ELSE coalesce(c.gone, 0) END AS would_deactivate,
-               coalesce(c.gone, 0) AS gone, coalesce(c.protected, false) AS protected
-        FROM staged st JOIN companies co ON co.id = st.company_id
-        LEFT JOIN cflag c ON c.company_id = st.company_id
-        ORDER BY coalesce(c.protected, false) DESC, would_deactivate DESC, st.new_jobs DESC
-        LIMIT 1000""")
+               coalesce(c.gone, 0) AS would_deactivate,
+               coalesce(c.gone, 0) AS gone, false AS protected,
+               coalesce(c.sharp_drop, false) AS sharp_drop,
+               (st.company_id IS NULL) AS returned_nothing
+        FROM cflag c FULL JOIN staged st ON st.company_id = c.company_id
+        JOIN companies co ON co.id = coalesce(st.company_id, c.company_id)
+        ORDER BY coalesce(c.sharp_drop, false) DESC, would_deactivate DESC, new_jobs DESC
+        LIMIT 1000""", types)
     companies = cur.fetchall()
     cur.connection.commit()
 
@@ -430,7 +471,8 @@ def review_summary():
             "promote_new_jobs": counts["ready"],
             "reactivate_returning_jobs": reactivate,
             "deactivate_gone_jobs": deactivate,
-            "protected_companies": sum(1 for c in companies if c["protected"]),
+            "protected_companies": 0,   # the partial-scrape exception was removed 2026-12-14
+            "sharp_drop_companies": sum(1 for c in companies if c["sharp_drop"]),
         },
         "companies": companies,
     })
@@ -453,8 +495,8 @@ def list_runs():
 @require_admin_key
 def approve_all():
     """The admin panel's "Approve all & promote" button. In one transaction:
-    reactivate returning jobs, deactivate jobs no longer listed (protected
-    companies skipped, every deactivation logged in jobs_gone_log), promote
+    reactivate returning jobs, deactivate every job the scrape did not find
+    for the run's company type (every deactivation logged in jobs_gone_log), promote
     every approved row, and empty jobs_staging.
 
     Body: {"run_id": <id from /review>, "approved_by": "<name>"}. Refused
@@ -472,6 +514,24 @@ def approve_all():
             return jsonify({"error": "Nothing to approve: that run isn't the latest batch waiting "
                                      "for approval", "run": run}), 409
 
+        # Run-level breaker (not a per-company exception): if an automatic
+        # promotion would deactivate more than AUTO_PROMOTE_MAX_GONE_SHARE of
+        # the run's in-scope active jobs, the scrape itself probably broke
+        # (browser crash, network outage). Stop and leave the batch waiting
+        # for a person to approve it in the admin panel; nothing is promoted
+        # or kept active by this, it only waits.
+        if approved_by == "auto":
+            limit = float(os.environ.get("AUTO_PROMOTE_MAX_GONE_SHARE") or 0.4)
+            cur.execute(COMPANY_STATS_CTE + " SELECT coalesce(sum(active), 0)::bigint AS active, "
+                        "coalesce(sum(gone), 0)::bigint AS gone FROM cflag", _type_values(run))
+            share = cur.fetchone()
+            if share["active"] and share["gone"] > limit * share["active"]:
+                cur.connection.rollback()
+                return jsonify({"error": f"Auto-promote stopped: it would deactivate {share['gone']} of "
+                                         f"{share['active']} active jobs (over {limit:.0%}). Check the scrape, "
+                                         f"then approve in the admin panel.",
+                                "would_deactivate": share["gone"], "active": share["active"]}), 409
+
         filt = _manual_removal_filter(cur)
         cur.execute("UPDATE jobs j SET is_active = TRUE, scraped_at = now() FROM " + REACTIVATE_WHERE + filt)
         reactivated = cur.rowcount
@@ -479,7 +539,7 @@ def approve_all():
         cur.execute(
             "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id) "
             "SELECT g.id, g.company_id, g.title, g.source_url, %s FROM (" + GONE_JOBS_SQL + ") g",
-            (run_id,))
+            [run_id] + _type_values(run))
         cur.execute("UPDATE jobs SET is_active = FALSE WHERE is_active AND id IN "
                     "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s)", (run_id,))
         deactivated = cur.rowcount
