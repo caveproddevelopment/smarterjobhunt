@@ -147,19 +147,43 @@ def _save_results_to_db(conn, batch_id: str, rows: list) -> None:
         cur.close()
 
 
-# 2026-12-14: each company's latest outcome, read by the backend's approve-all.
-# A company whose fetch FAILED (rate-limited, timed out, unreachable, blocked,
-# crashed) keeps its jobs that run: we could not look, so nothing is closed.
-# A company we reached keeps nothing it no longer lists. run_daily_cycle.py
-# empties this table when a run starts; scrape passes 2 and 3 overwrite it.
+# 2026-12-14: each company's latest outcome in a run, read by the backend's
+# approve-all. A company whose fetch FAILED (rate-limited, timed out,
+# unreachable, blocked, browser crashed) keeps its jobs that run: we could not
+# look, so nothing is closed. A company we reached keeps nothing it no longer
+# lists. Rows are keyed by run (PIPELINE_RUN_ID, set by run_daily_cycle.py;
+# 0 for a run outside the daily cycle), so each run's outcomes stay as
+# history; scrape passes 2 and 3 of a run overwrite that run's rows.
+# Same definition as run_daily_cycle.py's STATUS_DDL (keep them in step).
 STATUS_DDL = """
 CREATE TABLE IF NOT EXISTS scrape_company_status (
-    company_id  INTEGER PRIMARY KEY,
+    run_id      INTEGER NOT NULL DEFAULT 0,
+    company_id  INTEGER NOT NULL,
     stage       TEXT NOT NULL,
     failed      BOOLEAN NOT NULL,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, company_id)
 );
+DO $$ BEGIN
+    -- Only alters (and locks) the table the first time, on the old layout.
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'scrape_company_status'::regclass
+                   AND attname = 'run_id' AND NOT attisdropped) THEN
+        ALTER TABLE scrape_company_status ADD COLUMN run_id INTEGER NOT NULL DEFAULT 0;
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint
+        WHERE conrelid = 'scrape_company_status'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE scrape_company_status DROP CONSTRAINT scrape_company_status_pkey;
+        ALTER TABLE scrape_company_status ADD PRIMARY KEY (run_id, company_id);
+    END IF;
+END $$;
 """
+
+
+def _run_id() -> int:
+    try:
+        return int(os.environ.get("PIPELINE_RUN_ID") or 0)
+    except ValueError:
+        return 0
 
 FETCH_FAILURE_STAGES = {
     "ats_api_rate_limited", "ats_api_error", "blocked_bot_wall", "website_unreachable",
@@ -178,13 +202,14 @@ def _save_status_to_db(conn, rows: list) -> None:
     cur = conn.cursor()
     try:
         cur.execute(STATUS_DDL)
+        run_id = _run_id()
         for r in rows:
             cur.execute(
-                """INSERT INTO scrape_company_status (company_id, stage, failed)
-                   SELECT id, %s, %s FROM companies WHERE name = %s
-                   ON CONFLICT (company_id) DO UPDATE
+                """INSERT INTO scrape_company_status (run_id, company_id, stage, failed)
+                   SELECT %s, id, %s, %s FROM companies WHERE name = %s
+                   ON CONFLICT (run_id, company_id) DO UPDATE
                    SET stage = EXCLUDED.stage, failed = EXCLUDED.failed, updated_at = now()""",
-                (r["stage"], is_fetch_failure(r["stage"]), r["company_name"]))
+                (run_id, r["stage"], is_fetch_failure(r["stage"]), r["company_name"]))
         conn.commit()
     except Exception:
         conn.rollback()

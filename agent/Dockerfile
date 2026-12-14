@@ -15,9 +15,21 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
+# Playwright's browser lives at one fixed path, whatever user or HOME the
+# container runs with. Before 2026-12-14 it was installed under the build
+# user's HOME (/home/user/.cache) while Railway runs the worker as root, which
+# looks in /root/.cache: run 26 failed 894 of 964 companies with
+# "Executable doesn't exist at /root/.cache/ms-playwright/...".
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 # Install Python deps
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+# The browser the installed (pinned) Playwright expects, plus its system
+# libraries, in the same layer chain as the pip install above, so the two
+# can never drift apart. Readable by every user.
+RUN playwright install --with-deps chromium && chmod -R a+rX /ms-playwright
 
 # Copy application code
 COPY . .
@@ -27,8 +39,6 @@ RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user PATH=/home/user/.local/bin:$PATH
 
-# Install Playwright browser AS the app user (fixes the missing executable error)
-RUN playwright install chromium
 
 EXPOSE 7860
 
