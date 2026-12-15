@@ -363,8 +363,16 @@ CREATE TABLE IF NOT EXISTS job_link_checks (
     http_status   INTEGER,
     detail        TEXT,
     checked_run   INTEGER,
-    checked_at    TIMESTAMPTZ
+    checked_at    TIMESTAMPTZ,
+    attempts      INTEGER NOT NULL DEFAULT 0   -- link checks this run (agent retries "unclear")
 );
+-- Tables made before 2026-12-15 lack attempts; add it once (no lock after).
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'job_link_checks'::regclass
+                   AND attname = 'attempts' AND NOT attisdropped) THEN
+        ALTER TABLE job_link_checks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+    END IF;
+END $$;
 """
 # job_url_norm_v1() above is a copy of JOB_URL_NORM_SQL in
 # agent/agent/url_normalize.py (the backend and the scraper deploy
@@ -381,6 +389,11 @@ CREATE TABLE IF NOT EXISTS job_link_checks (
 #   * or its company isn't scraped by design (listing_status needs_review,
 #     inactive, ...; no outcome row this run): nothing verifies it ->
 #     'not_scraped'.
+#   * or its link still couldn't tell after LINK_CHECK_TRIES (3) checks in
+#     this run -> 'link_unclear' (Monte, 2026-12-15: no job is better than a
+#     bad job; it comes back through reactivation if a later scrape lists it).
+#     Applies to partial lists too. A job the link check never reached (time
+#     budget) has attempts 0 and still waits ('keep_wait').
 # A link that shows the job is still open keeps it ('keep_open') and resets
 # its count: the scrape missed it (run 28: SOL, 10x Genomics, Belite Bio...).
 #
@@ -391,7 +404,9 @@ CREATE TABLE IF NOT EXISTS job_link_checks (
 FULL_STAGES = ("ok_ats_api", "ok_career_scrape", "ats_api_empty_board")
 RETURNED_STAGES = FULL_STAGES + ("ok_ats_api_partial", "ok_career_scrape_partial")
 MISS_LIMIT = int(os.environ.get("MISS_LIMIT") or 2)
-CLOSE_DECISIONS = ("link_closed", "missed_twice", "not_scraped")
+# Keep equal to LINK_CHECK_TRIES in agent/run_daily_cycle.py.
+LINK_CHECK_TRIES = int(os.environ.get("LINK_CHECK_TRIES") or 3)
+CLOSE_DECISIONS = ("link_closed", "link_unclear", "missed_twice", "not_scraped")
 
 # Which companies' live jobs the batch speaks for, and how many of their
 # active jobs it didn't find.
@@ -425,6 +440,8 @@ WITH seen AS (
              WHEN sc.stage IS NULL THEN 'not_scraped'
              WHEN k.checked_run = %(run_id)s AND k.result = 'closed' THEN 'link_closed'
              WHEN k.checked_run = %(run_id)s AND k.result = 'open' THEN 'keep_open'
+             WHEN k.checked_run = %(run_id)s AND k.result = 'unclear'
+                  AND coalesce(k.attempts, 0) >= %(link_tries)s THEN 'link_unclear'
              WHEN sc.stage = ANY(%(full)s::text[])
                   AND coalesce(k.misses, 0)
                       + CASE WHEN k.last_miss_run = %(run_id)s THEN 0 ELSE 1 END >= %(miss_limit)s
@@ -489,7 +506,8 @@ def _params(run):
         vals = [ctype] if ctype else []
     return {"types": vals, "run_id": (run or {}).get("id") or 0,
             "returned": list(RETURNED_STAGES), "full": list(FULL_STAGES),
-            "miss_limit": MISS_LIMIT, "close": list(CLOSE_DECISIONS)}
+            "miss_limit": MISS_LIMIT, "close": list(CLOSE_DECISIONS),
+            "link_tries": LINK_CHECK_TRIES}
 
 
 def _fetch_health(cur, run_id):
@@ -519,6 +537,23 @@ def _manual_removal_filter(cur):
 JUNK_REJECTS = ("junk/placeholder title", "missing or malformed title", "no source_url")
 _JUNK_REJECTS_SQL = ", ".join("'" + r.replace("'", "''") + "'" for r in JUNK_REJECTS)
 
+# Menu, filter and pager text that is never a job title. Copy of JUNK_TITLE_RE
+# in agent/run_daily_cycle.py (the scraper's cleanup) -- keep the two
+# identical. Checked again on the production row itself when a job comes
+# back: old rows that went live before a pattern existed must not return
+# (run 29 brought back ~115 A Plus "All Brands"-type rows).
+JUNK_TITLE_RE = (
+    r"^(apply now|apply|careers?|jobs?|job openings?|open positions?|current openings?|home|menu"
+    r"|navigation|login|log in|sign in|search jobs?|view all jobs?|n/?a|null|undefined|lorem ipsum"
+    r"|test|read more|learn more|click here|read (the )?full (job )?description"
+    r"|view (job|details|job details|position|opening)|job details|more details|details"
+    r"|see details|join our team"
+    r"|all (brands?|locations?|categories|departments?|jobs|positions|openings|roles|teams|types)"
+    r"|(see|show|view) all( (jobs|positions|openings|roles))?|filters?|clear (all|filters?)"
+    r"|reset( filters?)?|sort by.*|(‹|«|<|>|»|›|\s)+|(‹+|«+|<+)? ?prev(ious)?( page)?"
+    r"|next( page)? ?(›+|»+|>+)?|first( page)?|last( page)?|page \d+|\d{1,3})$"
+)
+
 
 # Inactive jobs that are listed again: one row per job (company + normalised
 # link), the newest, and only when no live row of that job exists -- with
@@ -533,7 +568,9 @@ def _reactivate_ids_sql(filt):
           WHERE source_url IS NOT NULL
             AND coalesce(reject_reason, '') NOT IN (""" + _JUNK_REJECTS_SQL + """)) s
       ON s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url)
-    WHERE NOT j.is_active AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''""" + filt + """
+    WHERE NOT j.is_active AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''
+      AND j.title IS NOT NULL AND char_length(btrim(j.title)) >= 3
+      AND btrim(j.title) !~* '""" + JUNK_TITLE_RE.replace("'", "''") + """'""" + filt + """
       AND NOT EXISTS (SELECT 1 FROM jobs a WHERE a.is_active AND a.company_id = j.company_id
                       AND job_url_norm_v1(a.source_url) = s.url)
     ORDER BY j.company_id, s.url, j.id DESC
@@ -623,7 +660,8 @@ def review_summary():
             "promote_new_jobs": counts["ready"],
             "reactivate_returning_jobs": reactivate,
             "deactivate_gone_jobs": deactivate,
-            # why: link_closed (its page says so), missed_twice (not listed on
+            # why: link_closed (its page says so), link_unclear (3 link checks
+            # couldn't tell), missed_twice (not listed on
             # 2 scrapes in a row), not_scraped (needs_review etc.); kept:
             # keep_open (page shows it open), keep_wait (first miss / unclear)
             "not_listed_by_decision": decisions,

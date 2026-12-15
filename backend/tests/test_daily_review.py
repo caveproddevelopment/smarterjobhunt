@@ -22,7 +22,7 @@ def _company(cur, name, ctype=None, extra=()):
 
 def _job(cur, cid, url, active=True, text="desc"):
     cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text, is_active) "
-                "VALUES (%s, 'Job', %s, %s, %s) RETURNING id", (cid, url, text, active))
+                "VALUES (%s, 'Staff Nurse', %s, %s, %s) RETURNING id", (cid, url, text, active))
     return cur.fetchone()[0]
 
 
@@ -81,13 +81,14 @@ def _scenario(client, cur):
     return gone, back, untouched, silent, extra, run_id
 
 
-def _link(cur, run_id, job_ids, result="closed", misses=0, last_miss_run=None):
+def _link(cur, run_id, job_ids, result="closed", misses=0, last_miss_run=None, attempts=1):
     """What the scraper's link check (agent link_check step) recorded."""
     for jid in job_ids:
-        cur.execute("INSERT INTO job_link_checks (job_id, result, checked_run, misses, last_miss_run) "
-                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (job_id) DO UPDATE SET "
-                    "result = EXCLUDED.result, checked_run = EXCLUDED.checked_run",
-                    (jid, result, run_id, misses, last_miss_run))
+        cur.execute("INSERT INTO job_link_checks (job_id, result, checked_run, misses, last_miss_run, "
+                    "attempts) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (job_id) DO UPDATE SET "
+                    "result = EXCLUDED.result, checked_run = EXCLUDED.checked_run, "
+                    "attempts = EXCLUDED.attempts",
+                    (jid, result, run_id, misses, last_miss_run, attempts))
 
 
 def _close_links_of_unlisted(cur, run_id):
@@ -494,3 +495,52 @@ def test_junk_links_never_bring_old_rows_back(setup):
     assert body["reactivated"] == 1
     cur.execute("SELECT id, is_active FROM jobs WHERE company_id = %s", (co,))
     assert dict(cur.fetchall()) == {junk: False, real: True}
+
+
+def test_unclear_after_three_link_checks_closes(setup):
+    """Monte, 2026-12-15: no job is better than a bad job. A job the scrape
+    didn't find whose link still can't tell after 3 checks closes now
+    ('link_unclear'), on a full or a partial list. Fewer checks (the time
+    budget ran out) -> it waits as before."""
+    client, conn = setup
+    cur = conn.cursor()
+    full = _company(cur, "Full", "creative_jobs")
+    part = _company(cur, "Part", "creative_jobs")
+    stuck = _job(cur, full, "f/stuck")
+    short = _job(cur, full, "f/short")
+    stuck_p = _job(cur, part, "p/stuck")
+    run_id = _run(client, cur)
+    _outcome(cur, run_id, full, "ok_career_scrape")
+    _outcome(cur, run_id, part, "ok_career_scrape_partial")
+    _link(cur, run_id, [stuck, stuck_p], "unclear", attempts=3)
+    _link(cur, run_id, [short], "unclear", attempts=1)
+    live = client.get("/api/admin/staging/review", headers=H).get_json()["live_changes"]
+    assert live["not_listed_by_decision"] == {"link_unclear": 2, "keep_wait": 1}
+    body = _approve(client, run_id)
+    assert body["deactivated"] == 2
+    cur.execute("SELECT id FROM jobs WHERE is_active")
+    assert [r[0] for r in cur.fetchall()] == [short]
+    cur.execute("SELECT reason, count(*) FROM jobs_gone_log WHERE run_id = %s GROUP BY 1", (run_id,))
+    assert dict(cur.fetchall()) == {"link_unclear": 2}
+
+
+def test_old_junk_rows_never_come_back_even_if_staging_let_them_through(setup):
+    """Run 29: ~115 A Plus "All Brands"-type rows came back because their
+    staging rows weren't rejected. The production row's own title is checked
+    too when a job would come back."""
+    client, conn = setup
+    cur = conn.cursor()
+    co = _company(cur, "APlus2", "creative_jobs")
+    ids = {}
+    for url, title in (("x/1", "All Brands"), ("x/2", "‹‹ Previous"), ("x/3", "2"),
+                       ("x/4", "View all jobs"), ("x/5", "Registered Nurse")):
+        cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text, is_active) "
+                    "VALUES (%s, %s, %s, 'desc', false) RETURNING id", (co, title, url))
+        ids[title] = cur.fetchone()[0]
+        _stage(cur, co, url, "rejected", "already in jobs")
+    run_id = _run(client, cur)
+    _outcome(cur, run_id, co, "ok_career_scrape")
+    body = _approve(client, run_id)
+    assert body["reactivated"] == 1
+    cur.execute("SELECT title FROM jobs WHERE company_id = %s AND is_active", (co,))
+    assert [r[0] for r in cur.fetchall()] == ["Registered Nurse"]
