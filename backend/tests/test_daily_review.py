@@ -51,7 +51,7 @@ def _statuses(cur, run_id, ok=0, failed=0):
 def _scenario(client, cur):
     """Run type creative_jobs.
     Acme: 1 still listed, 1 gone, 1 returning, 1 new.
-    Big: 20 active, only 2 seen now -> 18 deactivated (under HOLD_MIN_GONE, not held).
+    Big: 20 active, only 2 seen now -> 18 deactivated (their links say closed).
     Silent (creative_jobs, returned nothing): its 1 job is deactivated.
     Extra (fortune500 + creative_jobs extra type, returned nothing): deactivated.
     OtherType (fortune500 only, not in staging): untouched."""
@@ -77,7 +77,25 @@ def _scenario(client, cur):
     for cid, stage in ((acme, "ok_career_scrape"), (big, "ok_ats_api"),
                        (silent_co, "ats_api_empty_board"), (extra_co, "ats_api_empty_board")):
         _outcome(cur, run_id, cid, stage)
+    _close_links_of_unlisted(cur, run_id)   # the link check found them all closed
     return gone, back, untouched, silent, extra, run_id
+
+
+def _link(cur, run_id, job_ids, result="closed", misses=0, last_miss_run=None):
+    """What the scraper's link check (agent link_check step) recorded."""
+    for jid in job_ids:
+        cur.execute("INSERT INTO job_link_checks (job_id, result, checked_run, misses, last_miss_run) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (job_id) DO UPDATE SET "
+                    "result = EXCLUDED.result, checked_run = EXCLUDED.checked_run",
+                    (jid, result, run_id, misses, last_miss_run))
+
+
+def _close_links_of_unlisted(cur, run_id):
+    """Every live job not in staging: its link says closed (this run)."""
+    cur.execute("SELECT j.id FROM jobs j WHERE j.is_active AND NOT EXISTS "
+                "(SELECT 1 FROM jobs_staging s WHERE s.company_id = j.company_id "
+                " AND s.source_url = j.source_url)")
+    _link(cur, run_id, [r[0] for r in cur.fetchall()])
 
 
 def _outcome(cur, run_id, cid, stage, failed=False):
@@ -94,7 +112,9 @@ def test_review_previews_without_changing_anything(setup):
     assert body["can_approve"] is True
     assert body["run"]["id"] == run_id
     assert body["live_changes"] == {"promote_new_jobs": 1, "reactivate_returning_jobs": 1,
-                                    "deactivate_gone_jobs": 21, "deactivate_duplicate_jobs": 0,
+                                    "deactivate_gone_jobs": 21,
+                                    "not_listed_by_decision": {"link_closed": 21},
+                                    "deactivate_duplicate_jobs": 0,
                                     "protected_companies": 0, "unverified_jobs_kept": 0,
                                     "unverified_companies": 0,
                                     "sharp_drop_companies": 1, "companies_checked": 4,
@@ -173,6 +193,7 @@ def test_company_whose_fetch_failed_keeps_its_jobs(setup):
     cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) VALUES "
                 "(%s, %s, 'ats_api_rate_limited', true), (%s, %s, 'ats_api_empty_board', false)",
                 (run_id, limited, run_id, empty))
+    _close_links_of_unlisted(cur, run_id)
     body = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "tester"}).get_json()
     assert body["deactivated"] == 1
@@ -303,6 +324,7 @@ def test_only_this_runs_failures_keep_jobs(setup):
     cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) VALUES "
                 "(%s, %s, 'website_unreachable', true), (%s, %s, 'ats_api_empty_board', false)",
                 (run_id - 1, old_fail, run_id, old_fail))
+    _close_links_of_unlisted(cur, run_id)
     body = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "tester"}).get_json()
     assert body["deactivated"] == 1
@@ -366,64 +388,109 @@ def test_links_match_after_normalising_and_duplicates_close(setup):
     assert cur.fetchone()[0] == 2
 
 
-def test_only_a_fully_read_list_closes_jobs(setup):
-    """Partial lists, 'no careers page found' and a missing outcome row keep
-    their jobs. A company not scraped by design (needs_review) still closes."""
+def test_only_a_returned_list_counts(setup):
+    """Failed fetches, "no careers page found" etc. and a missing outcome row
+    keep their jobs and count no miss. Partial lists get link checks but
+    count no miss. A company not scraped by design (needs_review) closes."""
     client, conn = setup
     cur = conn.cursor()
-    kept = {}
-    for name, stage in (("Partial", "ok_career_scrape_partial"), ("WdPartial", "ok_ats_api_partial"),
-                        ("NoPage", "no_careers_url_found"), ("Filtered", "scrape_all_links_filtered_out"),
-                        ("Invalid", "scrape_invalid_page"), ("AtsNot", "ats_detected_not_scraped"),
-                        ("NoRow", None)):
-        cid = _company(cur, name, "creative_jobs")
-        kept[name] = _job(cur, cid, f"{name}/1")
-        kept[name + "2"] = cid
+    jobs, cos = {}, {}
+    stages = (("Partial", "ok_career_scrape_partial"), ("WdPartial", "ok_ats_api_partial"),
+              ("NoPage", "no_careers_url_found"), ("Filtered", "scrape_all_links_filtered_out"),
+              ("Invalid", "scrape_invalid_page"), ("AtsNot", "ats_detected_not_scraped"))
+    for name, _ in stages + (("NoRow", None),):
+        cos[name] = _company(cur, name, "creative_jobs")
+        jobs[name] = _job(cur, cos[name], f"{name}/1")
     review = _company(cur, "Review", "creative_jobs")
     cur.execute("UPDATE companies SET listing_status = 'needs_review' WHERE id = %s", (review,))
     closed = _job(cur, review, "r/1")
     run_id = _run(client, cur)
-    for name, stage in (("Partial", "ok_career_scrape_partial"), ("WdPartial", "ok_ats_api_partial"),
-                        ("NoPage", "no_careers_url_found"), ("Filtered", "scrape_all_links_filtered_out"),
-                        ("Invalid", "scrape_invalid_page"), ("AtsNot", "ats_detected_not_scraped")):
-        _outcome(cur, run_id, kept[name + "2"], stage)
+    for name, stage in stages:
+        _outcome(cur, run_id, cos[name], stage)
+    _link(cur, run_id, [jobs["Partial"]], "closed")          # a partial list's job, link closed
+    _link(cur, run_id - 1, [jobs["WdPartial"]], "unclear", misses=5, last_miss_run=run_id - 1)
 
     live = client.get("/api/admin/staging/review", headers=H).get_json()["live_changes"]
-    assert live["deactivate_gone_jobs"] == 1
-    assert (live["unverified_jobs_kept"], live["unverified_companies"]) == (7, 7)
+    assert live["not_listed_by_decision"] == {"not_scraped": 1, "link_closed": 1, "keep_wait": 1}
+    assert (live["unverified_jobs_kept"], live["unverified_companies"]) == (5, 5)
     body = client.post("/api/admin/staging/approve-all", headers=H,
                        json={"run_id": run_id, "approved_by": "tester"}).get_json()
-    assert body["deactivated"] == 1
-    cur.execute("SELECT id FROM jobs WHERE NOT is_active")
-    assert [r[0] for r in cur.fetchall()] == [closed]
+    assert body["deactivated"] == 2
+    cur.execute("SELECT id FROM jobs WHERE NOT is_active ORDER BY id")
+    assert [r[0] for r in cur.fetchall()] == sorted([closed, jobs["Partial"]])
+    cur.execute("SELECT misses FROM job_link_checks WHERE job_id = %s", (jobs["WdPartial"],))
+    assert cur.fetchone()[0] == 5                             # partial list: no miss counted
+    cur.execute("SELECT reason, count(*) FROM jobs_gone_log WHERE run_id = %s GROUP BY 1", (run_id,))
+    assert dict(cur.fetchall()) == {"not_scraped": 1, "link_closed": 1}
 
 
-def test_a_list_cut_short_is_held(setup):
-    """Run 27: Workday stopped at 120 of 687. A company we read that lost 50+
-    jobs with under half seen keeps them all, flagged as protected."""
+def _approve(client, run_id):
+    resp = client.post("/api/admin/staging/approve-all", headers=H,
+                       json={"run_id": run_id, "approved_by": "tester"})
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()
+
+
+def test_link_check_decides_and_two_misses_close(setup):
+    """Run 28: website scrapes missed open jobs. A job the scrape didn't find:
+    link closed -> closed now; link open -> kept, count reset; unclear or not
+    checked -> kept the first time, closed when the next scrape misses it too.
+    A job listed again starts over."""
     client, conn = setup
     cur = conn.cursor()
-    bd = _company(cur, "BD", "creative_jobs")
-    for i in range(200):
-        _job(cur, bd, f"bd/{i}")
-    for i in range(60):
-        _stage(cur, bd, f"bd/{i}", "rejected", "already in jobs")
-    shrank = _company(cur, "Shrank", "creative_jobs")     # 60 of 100 seen: real turnover, closes
-    for i in range(100):
-        _job(cur, shrank, f"sh/{i}")
-    for i in range(60):
-        _stage(cur, shrank, f"sh/{i}", "rejected", "already in jobs")
-    run_id = _run(client, cur)
-    _outcome(cur, run_id, bd, "ok_ats_api")
-    _outcome(cur, run_id, shrank, "ok_career_scrape")
+    co = _company(cur, "Site", "creative_jobs")
+    listed = _job(cur, co, "s/listed")
+    gone = _job(cur, co, "s/gone")
+    still_open = _job(cur, co, "s/open")
+    unclear = _job(cur, co, "s/unclear")
+    unchecked = _job(cur, co, "s/unchecked")
+    comes_back = _job(cur, co, "s/back")
+    _stage(cur, co, "s/listed", "rejected", "already in jobs")
 
-    body = client.get("/api/admin/staging/review", headers=H).get_json()
-    by_name = {c["name"]: c for c in body["companies"]}
-    assert by_name["BD"]["protected"] is True and by_name["BD"]["would_deactivate"] == 0
-    assert by_name["Shrank"]["protected"] is False and by_name["Shrank"]["would_deactivate"] == 40
-    assert body["live_changes"]["protected_companies"] == 1
-    res = client.post("/api/admin/staging/approve-all", headers=H,
-                      json={"run_id": run_id, "approved_by": "tester"}).get_json()
-    assert res["deactivated"] == 40
-    cur.execute("SELECT count(*) FROM jobs WHERE company_id = %s AND is_active", (bd,))
-    assert cur.fetchone()[0] == 200
+    # Run 1: one miss for each of the five.
+    r1 = _run(client, cur)
+    _outcome(cur, r1, co, "ok_career_scrape")
+    _link(cur, r1, [gone], "closed")
+    _link(cur, r1, [still_open], "open")
+    _link(cur, r1, [unclear, comes_back], "unclear")
+    live = client.get("/api/admin/staging/review", headers=H).get_json()["live_changes"]
+    assert live["not_listed_by_decision"] == {"link_closed": 1, "keep_open": 1, "keep_wait": 3}
+    body = _approve(client, r1)
+    assert body["deactivated"] == 1
+    cur.execute("SELECT job_id, misses FROM job_link_checks ORDER BY job_id")
+    assert dict(cur.fetchall()) == {still_open: 0, unclear: 1, unchecked: 1, comes_back: 1}
+
+    # Run 2: listed again: comes_back. Missed again: the rest.
+    cur.execute("UPDATE pipeline_runs SET status = 'promoted' WHERE id = %s", (r1,))
+    _stage(cur, co, "s/listed", "rejected", "already in jobs")
+    _stage(cur, co, "s/back", "rejected", "already in jobs")
+    r2 = _run(client, cur)
+    _outcome(cur, r2, co, "ok_career_scrape")
+    _link(cur, r2, [still_open], "open")
+    _link(cur, r2, [unclear], "unclear")
+    body = _approve(client, r2)
+    assert body["not_listed_by_decision"] == {"keep_open": 1, "missed_twice": 2}
+    cur.execute("SELECT id, is_active FROM jobs WHERE company_id = %s", (co,))
+    assert dict(cur.fetchall()) == {listed: True, gone: False, still_open: True, unclear: False,
+                                    unchecked: False, comes_back: True}
+    cur.execute("SELECT job_id, misses FROM job_link_checks ORDER BY job_id")
+    assert dict(cur.fetchall()) == {still_open: 0}            # closed and listed jobs start over
+    cur.execute("SELECT reason, count(*) FROM jobs_gone_log WHERE run_id = %s GROUP BY 1", (r2,))
+    assert dict(cur.fetchall()) == {"missed_twice": 2}
+
+
+def test_junk_links_never_bring_old_rows_back(setup):
+    """Run 28 reactivated 114 menu/filter links ("All Brands", "‹‹ previous")."""
+    client, conn = setup
+    cur = conn.cursor()
+    co = _company(cur, "APlus", "creative_jobs")
+    junk = _job(cur, co, "a/all-brands", active=False)
+    real = _job(cur, co, "a/nurse-42", active=False)
+    _stage(cur, co, "a/all-brands", "rejected", "junk/placeholder title")
+    _stage(cur, co, "a/nurse-42", "rejected", "already in jobs")
+    run_id = _run(client, cur)
+    _outcome(cur, run_id, co, "ok_career_scrape")
+    body = _approve(client, run_id)
+    assert body["reactivated"] == 1
+    cur.execute("SELECT id, is_active FROM jobs WHERE company_id = %s", (co,))
+    assert dict(cur.fetchall()) == {junk: False, real: True}
