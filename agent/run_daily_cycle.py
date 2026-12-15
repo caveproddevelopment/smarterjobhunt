@@ -112,6 +112,14 @@ LINK_CHECK_MINUTES = float(os.environ.get("LINK_CHECK_MINUTES") or 45)
 LINK_CHECK_WORKERS = int(os.environ.get("LINK_CHECK_WORKERS") or 12)
 LINK_CHECK_PER_HOST = int(os.environ.get("LINK_CHECK_PER_HOST") or 2)
 LINK_CHECK_PAUSE = float(os.environ.get("LINK_CHECK_PAUSE") or 0.3)
+# A link that can't tell is checked again, up to LINK_CHECK_TRIES times in all
+# (only the still-unclear ones each pass), LINK_CHECK_RETRY_WAIT seconds apart,
+# each retry pass capped at LINK_CHECK_RETRY_MINUTES. Still unclear after the
+# last try -> the backend closes it ('link_unclear'). Keep LINK_CHECK_TRIES
+# equal to the backend's (backend/routes/staging.py).
+LINK_CHECK_TRIES = int(os.environ.get("LINK_CHECK_TRIES") or 3)
+LINK_CHECK_RETRY_WAIT = float(os.environ.get("LINK_CHECK_RETRY_WAIT") or 60)
+LINK_CHECK_RETRY_MINUTES = float(os.environ.get("LINK_CHECK_RETRY_MINUTES") or 20)
 LINK_CHECKS_DDL = """
 CREATE TABLE IF NOT EXISTS job_link_checks (
     job_id        INTEGER PRIMARY KEY,
@@ -121,8 +129,10 @@ CREATE TABLE IF NOT EXISTS job_link_checks (
     http_status   INTEGER,
     detail        TEXT,
     checked_run   INTEGER,
-    checked_at    TIMESTAMPTZ
+    checked_at    TIMESTAMPTZ,
+    attempts      INTEGER NOT NULL DEFAULT 0
 );
+ALTER TABLE job_link_checks ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 """
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -143,6 +153,21 @@ JUNK_DESC = (
     r"|enable cookies|we use cookies|cookies? (policy|settings|preferences)"
     r"|page not found|\y404\y|access denied|just a moment|checking your browser"
     r"|^\W*(sign in|log in|apply now|click here|undefined|null|n/?a|error)\W*$"
+)
+
+# Menu, filter and pager text that is never a job title. Copy of
+# JUNK_TITLE_RE in backend/routes/staging.py, which also checks it on old rows
+# coming back (reactivation) -- keep the two identical.
+JUNK_TITLE_RE = (
+    r"^(apply now|apply|careers?|jobs?|job openings?|open positions?|current openings?|home|menu"
+    r"|navigation|login|log in|sign in|search jobs?|view all jobs?|n/?a|null|undefined|lorem ipsum"
+    r"|test|read more|learn more|click here|read (the )?full (job )?description"
+    r"|view (job|details|job details|position|opening)|job details|more details|details"
+    r"|see details|join our team"
+    r"|all (brands?|locations?|categories|departments?|jobs|positions|openings|roles|teams|types)"
+    r"|(see|show|view) all( (jobs|positions|openings|roles))?|filters?|clear (all|filters?)"
+    r"|reset( filters?)?|sort by.*|(‹|«|<|>|»|›|\s)+|(‹+|«+|<+)? ?prev(ious)?( page)?"
+    r"|next( page)? ?(›+|»+|>+)?|first( page)?|last( page)?|page \d+|\d{1,3})$"
 )
 
 RUNS_DDL = """
@@ -346,10 +371,9 @@ class Cycle:
             UPDATE jobs_staging SET review_status='rejected', reject_reason='missing or malformed title'
             WHERE review_status='pending' AND (title IS NULL OR btrim(title)=''
                   OR char_length(btrim(title))<3 OR char_length(title)>200)""")
-        c["junk_title"] = self.exec("rejected: junk/placeholder title", r"""
+        c["junk_title"] = self.exec("rejected: junk/placeholder title", """
             UPDATE jobs_staging SET review_status='rejected', reject_reason='junk/placeholder title'
-            WHERE review_status='pending'
-              AND btrim(title) ~* '^(apply now|apply|careers?|jobs?|job openings?|open positions?|current openings?|home|menu|navigation|login|log in|sign in|search jobs?|view all jobs?|n/?a|null|undefined|lorem ipsum|test|read more|learn more|click here|read (the )?full (job )?description|view (job|details|job details|position|opening)|job details|more details|details|see details|join our team)$'""")
+            WHERE review_status='pending' AND btrim(title) ~* %s""", (JUNK_TITLE_RE,))
         c["no_source_url"] = self.exec("rejected: no source_url", """
             UPDATE jobs_staging SET review_status='rejected', reject_reason='no source_url'
             WHERE review_status='pending' AND (source_url IS NULL OR btrim(source_url)='')""")
@@ -469,9 +493,11 @@ class Cycle:
     def link_check(self):
         """Open the link of every live job this scrape didn't find, at
         companies whose scrape returned a list, and record whether the
-        posting is still open (job_link_checks). The backend closes a job only
-        when its link says closed, or when it isn't listed on 2 scrapes in a
-        row and its link didn't show it open. Same company scope and link
+        posting is still open (job_link_checks). Links that can't tell are
+        checked again, up to LINK_CHECK_TRIES times in all. The backend closes
+        a job when its link says closed, when it is still unclear after every
+        try, or when it isn't listed on 2 scrapes in a row and its link didn't
+        show it open. Same company scope and link
         matching as the backend's COMPANY_STATS_CTE (backend/routes/staging.py)."""
         self.cur.execute(LINK_CHECKS_DDL)
         self.conn.commit()
@@ -489,38 +515,66 @@ class Cycle:
             LIMIT %s""", (self.run_id, list(RETURNED_STAGES), self.run_id, LINK_CHECK_MAX))
         rows = self.cur.fetchall()
         log(f"link check: {len(rows)} jobs the scrape didn't find")
-        counts = Counter()
-        deadline = time.time() + LINK_CHECK_MINUTES * 60
         host_locks = defaultdict(lambda: threading.Semaphore(LINK_CHECK_PER_HOST))
         local = threading.local()
+        final = {}            # job id -> result of its last check
+        passes = []
+        pending = rows
+        for attempt in range(1, LINK_CHECK_TRIES + 1):
+            if not pending:
+                break
+            if attempt > 1:
+                log(f"link check: pass {attempt} for {len(pending)} unclear links "
+                    f"(after {LINK_CHECK_RETRY_WAIT:.0f}s)")
+                time.sleep(LINK_CHECK_RETRY_WAIT)
+            minutes = LINK_CHECK_MINUTES if attempt == 1 else LINK_CHECK_RETRY_MINUTES
+            deadline = time.time() + minutes * 60
 
-        def one(row):
-            jid, title, url = row
-            if time.time() > deadline:
-                return jid, None
-            if not hasattr(local, "s"):
-                local.s = requests.Session()
-            with host_locks[(urlparse(url or "").hostname or "").lower()]:
-                res = check_link(url, title, local.s)
-                time.sleep(LINK_CHECK_PAUSE)
-            return jid, res
+            def one(row, deadline=deadline):
+                jid, title, url = row
+                if time.time() > deadline:
+                    return jid, None
+                if not hasattr(local, "s"):
+                    local.s = requests.Session()
+                with host_locks[(urlparse(url or "").hostname or "").lower()]:
+                    res = check_link(url, title, local.s)
+                    time.sleep(LINK_CHECK_PAUSE)
+                return jid, res
 
-        with ThreadPoolExecutor(max_workers=LINK_CHECK_WORKERS) as pool:
-            for jid, res in pool.map(one, rows):
-                if res is None:
-                    counts["not checked (time budget)"] += 1
-                    continue
-                result, status, detail = res
-                counts[result] += 1
-                self.cur.execute("""
-                    INSERT INTO job_link_checks (job_id, result, http_status, detail, checked_run, checked_at)
-                    VALUES (%s, %s, %s, %s, %s, now())
-                    ON CONFLICT (job_id) DO UPDATE SET result = EXCLUDED.result,
-                        http_status = EXCLUDED.http_status, detail = EXCLUDED.detail,
-                        checked_run = EXCLUDED.checked_run, checked_at = EXCLUDED.checked_at""",
-                                 (jid, result, status, (detail or "")[:300], self.run_id))
-                self.conn.commit()
-        self.stats["link_check"] = {"jobs": len(rows), **counts}
+            pc = Counter()
+            unclear_ids = set()
+            with ThreadPoolExecutor(max_workers=LINK_CHECK_WORKERS) as pool:
+                for jid, res in pool.map(one, pending):
+                    if res is None:
+                        pc["not checked (time budget)"] += 1
+                        continue
+                    result, status, detail = res
+                    pc[result] += 1
+                    final[jid] = result
+                    if result == "unclear":
+                        unclear_ids.add(jid)
+                    # attempts = how many checks this run; the backend closes
+                    # a job still "unclear" after LINK_CHECK_TRIES of them.
+                    self.cur.execute("""
+                        INSERT INTO job_link_checks (job_id, result, http_status, detail,
+                                                     checked_run, checked_at, attempts)
+                        VALUES (%s, %s, %s, %s, %s, now(), %s)
+                        ON CONFLICT (job_id) DO UPDATE SET result = EXCLUDED.result,
+                            http_status = EXCLUDED.http_status, detail = EXCLUDED.detail,
+                            checked_run = EXCLUDED.checked_run, checked_at = EXCLUDED.checked_at,
+                            attempts = EXCLUDED.attempts""",
+                                     (jid, result, status, (detail or "")[:300], self.run_id, attempt))
+                    self.conn.commit()
+            passes.append({"pass": attempt, "checked": len(pending), **pc})
+            log(f"link check pass {attempt}: {dict(pc)}")
+            pending = [r for r in pending if r[0] in unclear_ids]
+        counts = Counter(final.values())
+        counts["not checked (time budget)"] = len(rows) - len(final)
+        if not counts["not checked (time budget)"]:
+            del counts["not checked (time budget)"]
+        self.stats["link_check"] = {"jobs": len(rows), **counts,
+                                    "unclear_after_all_tries": counts.get("unclear", 0),
+                                    "passes": passes}
         log(f"link check: {dict(counts)}")
 
     def browser_check(self):

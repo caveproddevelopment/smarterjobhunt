@@ -4,8 +4,10 @@ Used after the scrape (run_daily_cycle.py, step "link_check") for every live
 job the scrape didn't find. The backend closes a job when its link says it is
 closed, and keeps it when its link shows it open: a website scrape often
 misses jobs that are still posted (run 28: SOL Mental Health, 10x Genomics,
-Belite Bio and others lost open jobs). When the link can't tell, the job
-waits; it closes if a second scrape in a row doesn't list it either.
+Belite Bio and others lost open jobs). When the link can't tell, it is
+checked again (3 tries in all, run_daily_cycle.py LINK_CHECK_TRIES); still
+unclear after the last try, the job closes (Monte, 2026-12-15: no job is
+better than a bad job).
 
 check_link(url, title) -> (result, http_status, detail)
     result: "closed" | "open" | "unclear"

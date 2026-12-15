@@ -566,9 +566,57 @@ def test_link_check_opens_the_link_of_every_job_the_scrape_missed(db, monkeypatc
     assert checked == ["a/missed?_=1702500000123"]      # not the listed job, not the failed company's
     cur.execute("SELECT r.id, r.stats FROM pipeline_runs r")
     run_id, stats = cur.fetchone()
-    assert stats["link_check"] == {"jobs": 1, "closed": 1}
+    assert stats["link_check"] == {"jobs": 1, "closed": 1, "unclear_after_all_tries": 0,
+                                   "passes": [{"pass": 1, "checked": 1, "closed": 1}]}
     cur.execute("SELECT j.source_url, k.result, k.http_status, k.checked_run "
                 "FROM job_link_checks k JOIN jobs j ON j.id = k.job_id")
     assert cur.fetchall() == [("a/missed?_=1702500000123", "closed", 404, run_id)]
     cur.execute("SELECT count(*) FROM jobs WHERE is_active")
     assert cur.fetchone()[0] == 3                        # nothing closed here; the backend decides
+
+
+def test_unclear_links_are_checked_three_times(db, monkeypatch):
+    """Monte, 2026-12-15: a link that can't tell is checked again, up to 3
+    times in all; only the still-unclear ones go round again. attempts records
+    how many checks ran, so the backend can close the ones still unclear."""
+    url, conn = db
+    cur = conn.cursor()
+    cur.execute("INSERT INTO companies (name, company_type) VALUES ('A', 'creative_jobs')")
+    for link in ("a/listed", "a/flaky", "a/stuck", "a/dead"):
+        cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
+                    "SELECT id, 'Old', %s, 'x' FROM companies WHERE name='A'", (link,))
+    conn.commit()
+    calls, envs = [], []
+    tools = fake_tools(conn, calls, {1: [("A", "a/listed", None)]}, envs)
+
+    def scrape_and_record(cmd, cwd=None, env=None):
+        rc = tools(cmd, cwd, env)
+        if cmd[1] == "run_ingestion_db_async.py":
+            cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) "
+                        "SELECT %s, id, 'ok_career_scrape', false FROM companies "
+                        "ON CONFLICT DO NOTHING", (int(env["PIPELINE_RUN_ID"]),))
+            conn.commit()
+        return rc
+    monkeypatch.setattr(D.subprocess, "call", scrape_and_record)
+    monkeypatch.setattr(D, "LINK_CHECK_RETRY_WAIT", 0)
+    seen = []
+
+    def fake_check(link, title, session=None):
+        seen.append(link)
+        if link == "a/dead":
+            return "closed", 404, "http 404"
+        if link == "a/flaky" and seen.count(link) == 2:
+            return "open", 200, "title on page"
+        return "unclear", None, "Timeout"
+    monkeypatch.setattr(D, "check_link", fake_check)
+
+    assert D.main(["--company-type", "creative_jobs", "--database-url", url]) == 0
+    assert sorted(seen) == ["a/dead", "a/flaky", "a/flaky", "a/stuck", "a/stuck", "a/stuck"]
+    cur.execute("SELECT stats FROM pipeline_runs")
+    lc = cur.fetchone()[0]["link_check"]
+    assert (lc["jobs"], lc["closed"], lc["open"], lc["unclear"]) == (3, 1, 1, 1)
+    assert [p["checked"] for p in lc["passes"]] == [3, 2, 1]
+    cur.execute("SELECT j.source_url, k.result, k.attempts FROM job_link_checks k "
+                "JOIN jobs j ON j.id = k.job_id ORDER BY 1")
+    assert cur.fetchall() == [("a/dead", "closed", 1), ("a/flaky", "open", 2),
+                              ("a/stuck", "unclear", 3)]
