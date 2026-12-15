@@ -527,3 +527,48 @@ def test_scraper_saves_statuses_per_run_and_upgrades_the_old_table(db, monkeypat
     c.execute("SELECT run_id, stage, failed FROM scrape_company_status ORDER BY run_id")
     assert c.fetchall() == [(7, "scrape_browser_error", True), (8, "ats_api_empty_board", False)]
     conn.commit()
+
+
+def test_link_check_opens_the_link_of_every_job_the_scrape_missed(db, monkeypatch):
+    """Run 28 closed open jobs a website scrape missed. Now every live job the
+    scrape didn't find (at a company whose scrape returned a list) gets its
+    own link checked, recorded in job_link_checks for the backend to use."""
+    url, conn = db
+    cur = conn.cursor()
+    cur.executemany("INSERT INTO companies (name, company_type) VALUES (%s, 'creative_jobs')",
+                    [("A",), ("Down",)])
+    for name, link in (("A", "a/live"), ("A", "a/missed?_=1702500000123"), ("Down", "d/1")):
+        cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
+                    "SELECT id, 'Old', %s, 'x' FROM companies WHERE name=%s", (link, name))
+    conn.commit()
+    calls, envs = [], []
+    tools = fake_tools(conn, calls, {1: [("A", "a/live", None), ("A", "a/new", None)]}, envs)
+
+    def scrape_and_record(cmd, cwd=None, env=None):
+        rc = tools(cmd, cwd, env)
+        if cmd[1] == "run_ingestion_db_async.py":
+            run_id = int(env["PIPELINE_RUN_ID"])
+            cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) "
+                        "SELECT %s, id, CASE name WHEN 'A' THEN 'ok_career_scrape' "
+                        "ELSE 'website_unreachable' END, name <> 'A' FROM companies "
+                        "ON CONFLICT DO NOTHING", (run_id,))
+            conn.commit()
+        return rc
+    monkeypatch.setattr(D.subprocess, "call", scrape_and_record)
+    checked = []
+
+    def fake_check(link, title, session=None):
+        checked.append(link)
+        return "closed", 404, "http 404"
+    monkeypatch.setattr(D, "check_link", fake_check)
+
+    assert D.main(["--company-type", "creative_jobs", "--database-url", url]) == 0
+    assert checked == ["a/missed?_=1702500000123"]      # not the listed job, not the failed company's
+    cur.execute("SELECT r.id, r.stats FROM pipeline_runs r")
+    run_id, stats = cur.fetchone()
+    assert stats["link_check"] == {"jobs": 1, "closed": 1}
+    cur.execute("SELECT j.source_url, k.result, k.http_status, k.checked_run "
+                "FROM job_link_checks k JOIN jobs j ON j.id = k.job_id")
+    assert cur.fetchall() == [("a/missed?_=1702500000123", "closed", 404, run_id)]
+    cur.execute("SELECT count(*) FROM jobs WHERE is_active")
+    assert cur.fetchone()[0] == 3                        # nothing closed here; the backend decides

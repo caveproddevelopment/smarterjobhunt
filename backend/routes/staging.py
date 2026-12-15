@@ -355,52 +355,55 @@ DO $$ BEGIN
         CREATE INDEX jobs_company_url_norm_idx ON jobs (company_id, job_url_norm_v1(source_url));
     END IF;
 END $$;
+CREATE TABLE IF NOT EXISTS job_link_checks (
+    job_id        INTEGER PRIMARY KEY,
+    misses        INTEGER NOT NULL DEFAULT 0,  -- approved scrapes in a row that didn't list it
+    last_miss_run INTEGER,
+    result        TEXT,                         -- closed | open | unclear (latest link check)
+    http_status   INTEGER,
+    detail        TEXT,
+    checked_run   INTEGER,
+    checked_at    TIMESTAMPTZ
+);
 """
 # job_url_norm_v1() above is a copy of JOB_URL_NORM_SQL in
 # agent/agent/url_normalize.py (the backend and the scraper deploy
 # separately) -- keep the two identical.
 
-# Scrape outcomes (scrape_company_status.stage) after which a company's
-# missing jobs may be closed: we saw its whole list. Everything else --
-# fetch failures, partial lists (ok_*_partial), "no careers page found",
-# "all links filtered out", "invalid page", ... -- keeps its jobs that run.
-# Run 26/27: those other stages were recorded as failed=false and closed
-# live jobs at companies whose page we never actually read.
-CLOSABLE_STAGES = ("ok_ats_api", "ok_career_scrape", "ats_api_empty_board")
-
-# A company we did read, that lost at least HOLD_MIN_GONE jobs and under
-# half of its active jobs were seen, is held: nothing closed, flagged in
-# /review. Run 27: Workday boards cut off at exactly 120 or 200 jobs, other
-# sites at 50 or 1,700, and approve-all would have closed ~3,300 live jobs.
-# Safe to have again now that links are matched after normalising (the
-# old version of this exception is what let Synergy's ?_= duplicates pile
-# up); duplicates are closed separately, see DUPLICATES_SQL.
-HOLD_MIN_GONE = int(os.environ.get("HOLD_MIN_GONE") or 50)
+# Closing jobs (2026-12-14, after run 28): a job is closed only when
+#   * its own link says so -- the scraper checks the link of every job the
+#     scrape didn't find (agent/agent/link_check.py, results in
+#     job_link_checks for this run): 404/410, a redirect away from the job,
+#     or a "no longer available" page -> 'link_closed';
+#   * or it wasn't listed on MISS_LIMIT (2) approved scrapes in a row and its
+#     link didn't show it as open -> 'missed_twice' (the backstop for pages a
+#     plain request can't read);
+#   * or its company isn't scraped by design (listing_status needs_review,
+#     inactive, ...; no outcome row this run): nothing verifies it ->
+#     'not_scraped'.
+# A link that shows the job is still open keeps it ('keep_open') and resets
+# its count: the scrape missed it (run 28: SOL, 10x Genomics, Belite Bio...).
+#
+# Only companies whose scrape returned a list count (RETURNED_STAGES). A
+# failed fetch, "no careers page found" etc. touch nothing and count no miss.
+# A partial list (ok_*_partial) gets link checks but counts no miss: we know
+# we didn't see all of it.
+FULL_STAGES = ("ok_ats_api", "ok_career_scrape", "ats_api_empty_board")
+RETURNED_STAGES = FULL_STAGES + ("ok_ats_api_partial", "ok_career_scrape_partial")
+MISS_LIMIT = int(os.environ.get("MISS_LIMIT") or 2)
+CLOSE_DECISIONS = ("link_closed", "missed_twice", "not_scraped")
 
 # Which companies' live jobs the batch speaks for, and how many of their
-# active jobs are no longer listed.
-#
-# Rule: a job the scrape did not find is deactivated -- no job is better than
-# a bad job, and a job that comes back is reactivated by the next run that
-# finds it -- but only where we actually saw the company's whole list.
+# active jobs it didn't find.
 #
 # Links are matched after job_url_norm_v1() on both sides (tracking and
 # cache-buster parameters removed), so a live row stored before the scraper
 # normalised links ("...?_=1702...") still matches its scrape.
 #
-# Companies of the run's type (company_type or extra_company_types), plus any
-# company with rows in staging, are in scope only when:
-#   * this run read their whole list: scrape_company_status.stage is one of
-#     CLOSABLE_STAGES -- or
-#   * they aren't scraped by design (listing_status needs_review, inactive,
-#     ...) and so have no outcome row: nothing verifies their jobs, so they
-#     close.
-# An active company with any other outcome -- a failed fetch, a partial list,
-# "no careers page found", or no outcome row at all -- keeps its jobs.
-#
-# A company in scope is "protected" (held: nothing closed, flagged in
-# /review) when it lost at least HOLD_MIN_GONE jobs and under half of its
-# active jobs were seen. "sharp_drop" still flags big drops for information.
+# Scope: companies of the run's type (company_type or extra_company_types),
+# plus any company with rows in staging, that either returned a list this run
+# (RETURNED_STAGES) or aren't scraped by design (no outcome row and
+# listing_status not 'active'). "sharp_drop" flags big drops for information.
 #
 # Named parameters: see _params().
 COMPANY_STATS_CTE = """
@@ -410,36 +413,51 @@ WITH seen AS (
 ), outcome AS (
     SELECT company_id, stage FROM scrape_company_status WHERE run_id = %(run_id)s
 ), scope AS (
-    SELECT c.id AS company_id FROM companies c
+    SELECT c.id AS company_id, o.stage FROM companies c
     LEFT JOIN outcome o ON o.company_id = c.id
     WHERE (c.company_type = ANY(%(types)s::text[]) OR c.extra_company_types && %(types)s::text[]
            OR c.id IN (SELECT company_id FROM seen))
-      AND (o.stage = ANY(%(closable)s::text[])
+      AND (o.stage = ANY(%(returned)s::text[])
            OR (o.company_id IS NULL AND coalesce(c.listing_status, 'active') <> 'active'))
+), absent AS (
+    SELECT j.id, j.company_id, j.title, j.source_url, sc.stage,
+           CASE
+             WHEN sc.stage IS NULL THEN 'not_scraped'
+             WHEN k.checked_run = %(run_id)s AND k.result = 'closed' THEN 'link_closed'
+             WHEN k.checked_run = %(run_id)s AND k.result = 'open' THEN 'keep_open'
+             WHEN sc.stage = ANY(%(full)s::text[])
+                  AND coalesce(k.misses, 0)
+                      + CASE WHEN k.last_miss_run = %(run_id)s THEN 0 ELSE 1 END >= %(miss_limit)s
+               THEN 'missed_twice'
+             ELSE 'keep_wait'
+           END AS decision
+    FROM jobs j
+    JOIN scope sc ON sc.company_id = j.company_id
+    LEFT JOIN job_link_checks k ON k.job_id = j.id
+    WHERE j.is_active
+      AND NOT EXISTS (SELECT 1 FROM seen s
+                      WHERE s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url))
 ), cstat AS (
     SELECT j.company_id,
            count(*) AS active,
-           count(*) FILTER (WHERE s.company_id IS NULL) AS gone,
-           count(*) FILTER (WHERE s.company_id IS NOT NULL) AS seen_now
+           count(a.id) AS gone,
+           count(a.id) FILTER (WHERE a.decision = ANY(%(close)s::text[])) AS closing,
+           count(*) - count(a.id) AS seen_now
     FROM jobs j
-    LEFT JOIN seen s ON s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url)
+    LEFT JOIN absent a ON a.id = j.id
     WHERE j.is_active AND j.company_id IN (SELECT company_id FROM scope)
     GROUP BY j.company_id
 ), cflag AS (
-    SELECT *,
-           (gone >= %(hold_min)s AND seen_now * 2 < active
-            AND company_id IN (SELECT company_id FROM outcome)) AS protected,
+    SELECT *, false AS protected,
            (gone >= 10 AND gone * 2 >= active) AS sharp_drop
     FROM cstat
 )
 """
 
+# Jobs approve-all closes, with why (the decision is logged as the reason).
 GONE_JOBS_SQL = COMPANY_STATS_CTE + """
-SELECT j.id, j.company_id, j.title, j.source_url
-FROM jobs j JOIN cflag c ON c.company_id = j.company_id
-WHERE j.is_active AND NOT c.protected
-  AND NOT EXISTS (SELECT 1 FROM seen s
-                  WHERE s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url))
+SELECT a.id, a.company_id, a.title, a.source_url, a.decision
+FROM absent a WHERE a.decision = ANY(%(close)s::text[])
 """
 
 # Live rows that are the same job as another live row of the company (same
@@ -463,14 +481,15 @@ def _params(run):
     values a run covers, as the scraper selects them (agent/company_source.py's
     company_type_db_values: 'midsize' and 'midmarket' are the same list), the
     run id whose scrape_company_status rows apply, the closable stages and the
-    hold threshold. No run -> no type scope."""
+    miss rule. No run -> no type scope."""
     ctype = (run or {}).get("company_type") or ""
     if ctype in ("midsize", "midmarket"):
         vals = ["midmarket", "midsize"]
     else:
         vals = [ctype] if ctype else []
     return {"types": vals, "run_id": (run or {}).get("id") or 0,
-            "closable": list(CLOSABLE_STAGES), "hold_min": HOLD_MIN_GONE}
+            "returned": list(RETURNED_STAGES), "full": list(FULL_STAGES),
+            "miss_limit": MISS_LIMIT, "close": list(CLOSE_DECISIONS)}
 
 
 def _fetch_health(cur, run_id):
@@ -494,6 +513,13 @@ def _manual_removal_filter(cur):
     return "".join(" AND " + c for c in clauses)
 
 
+# Staging rows rejected for these reasons are menu links, filters and pagers
+# ("All Brands", "‹‹ previous"), not jobs: they never bring an old row back
+# (run 28 reactivated 114 of them).
+JUNK_REJECTS = ("junk/placeholder title", "missing or malformed title", "no source_url")
+_JUNK_REJECTS_SQL = ", ".join("'" + r.replace("'", "''") + "'" for r in JUNK_REJECTS)
+
+
 # Inactive jobs that are listed again: one row per job (company + normalised
 # link), the newest, and only when no live row of that job exists -- with
 # normalised matching, Synergy's thousands of old "?_=" copies all match one
@@ -503,7 +529,9 @@ def _reactivate_ids_sql(filt):
     SELECT DISTINCT ON (j.company_id, s.url) j.id
     FROM jobs j
     JOIN (SELECT DISTINCT company_id, job_url_norm_v1(source_url) AS url
-          FROM jobs_staging WHERE source_url IS NOT NULL) s
+          FROM jobs_staging
+          WHERE source_url IS NOT NULL
+            AND coalesce(reject_reason, '') NOT IN (""" + _JUNK_REJECTS_SQL + """)) s
       ON s.company_id = j.company_id AND s.url = job_url_norm_v1(j.source_url)
     WHERE NOT j.is_active AND j.raw_text IS NOT NULL AND btrim(j.raw_text) <> ''""" + filt + """
       AND NOT EXISTS (SELECT 1 FROM jobs a WHERE a.is_active AND a.company_id = j.company_id
@@ -544,12 +572,13 @@ def review_summary():
     reactivate = cur.fetchone()["n"]
     params = _params(run)
     health = _fetch_health(cur, params["run_id"])
-    cur.execute("SELECT count(*) AS n FROM (" + GONE_JOBS_SQL + ") g", params)
-    deactivate = cur.fetchone()["n"]
+    cur.execute(COMPANY_STATS_CTE + " SELECT decision, count(*) AS n FROM absent GROUP BY 1", params)
+    decisions = {r["decision"]: r["n"] for r in cur.fetchall()}
+    deactivate = sum(decisions.get(d, 0) for d in CLOSE_DECISIONS)
     cur.execute("SELECT count(*) AS n FROM (" + DUPLICATES_SQL + ") d", params)
     duplicates = cur.fetchone()["n"]
-    # Live jobs of the run's type at companies this run couldn't vouch for
-    # (failed, partial, no careers page found, ...): kept, not verified.
+    # Live jobs of the run's type at companies whose scrape returned nothing
+    # usable (failed, no careers page found, ...): kept, not verified.
     cur.execute(COMPANY_STATS_CTE + """
         SELECT count(*) AS jobs, count(DISTINCT j.company_id) AS companies
         FROM jobs j JOIN companies c ON c.id = j.company_id
@@ -572,8 +601,7 @@ def review_summary():
                coalesce(st.new_jobs, 0) AS new_jobs, coalesce(st.still_listed, 0) AS still_listed,
                coalesce(st.rejected, 0) AS rejected,
                coalesce(c.active, 0) AS active_now,
-               CASE WHEN coalesce(c.protected, false) THEN 0 ELSE coalesce(c.gone, 0) END
-                   AS would_deactivate,
+               coalesce(c.closing, 0) AS would_deactivate,
                coalesce(c.gone, 0) AS gone, coalesce(c.protected, false) AS protected,
                coalesce(c.sharp_drop, false) AS sharp_drop,
                (st.company_id IS NULL) AS returned_nothing,
@@ -581,8 +609,7 @@ def review_summary():
         FROM cflag c FULL JOIN staged st ON st.company_id = c.company_id
         JOIN companies co ON co.id = coalesce(st.company_id, c.company_id)
         LEFT JOIN outcome o ON o.company_id = co.id
-        ORDER BY coalesce(c.protected, false) DESC, coalesce(c.sharp_drop, false) DESC,
-                 would_deactivate DESC, new_jobs DESC
+        ORDER BY coalesce(c.sharp_drop, false) DESC, would_deactivate DESC, new_jobs DESC
         LIMIT 1000""", params)
     companies = cur.fetchall()
     cur.connection.commit()
@@ -596,6 +623,10 @@ def review_summary():
             "promote_new_jobs": counts["ready"],
             "reactivate_returning_jobs": reactivate,
             "deactivate_gone_jobs": deactivate,
+            # why: link_closed (its page says so), missed_twice (not listed on
+            # 2 scrapes in a row), not_scraped (needs_review etc.); kept:
+            # keep_open (page shows it open), keep_wait (first miss / unclear)
+            "not_listed_by_decision": decisions,
             "deactivate_duplicate_jobs": duplicates,
             "protected_companies": sum(1 for c in companies if c["protected"]),
             "unverified_jobs_kept": kept["jobs"],
@@ -669,7 +700,7 @@ def approve_all():
 
             limit = float(os.environ.get("AUTO_PROMOTE_MAX_GONE_SHARE") or 0.4)
             cur.execute(COMPANY_STATS_CTE + " SELECT coalesce(sum(active), 0)::bigint AS active, "
-                        "coalesce(sum(gone) FILTER (WHERE NOT protected), 0)::bigint AS gone FROM cflag",
+                        "coalesce(sum(closing), 0)::bigint AS gone FROM cflag",
                         _params(run))
             share = cur.fetchone()
             if share["active"] and share["gone"] > limit * share["active"]:
@@ -695,14 +726,42 @@ def approve_all():
                     "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s AND reason = 'duplicate_link')",
                     (run_id,))
         duplicates = cur.rowcount
+        # Jobs this scrape didn't find, each with its decision (see
+        # COMPANY_STATS_CTE). Closed ones are logged with the decision as the
+        # reason; the rest are kept and their miss count updated.
+        cur.execute("CREATE TEMP TABLE approve_absent ON COMMIT DROP AS " + COMPANY_STATS_CTE
+                    + " SELECT id, company_id, title, source_url, stage, decision FROM absent", params)
         cur.execute(
             "INSERT INTO jobs_gone_log (job_id, company_id, title, source_url, run_id, reason) "
-            "SELECT g.id, g.company_id, g.title, g.source_url, %(run_id)s, 'not_listed' "
-            "FROM (" + GONE_JOBS_SQL + ") g", params)
+            "SELECT id, company_id, title, source_url, %(run_id)s, decision FROM approve_absent "
+            "WHERE decision = ANY(%(close)s::text[])", params)
         cur.execute("UPDATE jobs SET is_active = FALSE WHERE is_active AND id IN "
-                    "(SELECT job_id FROM jobs_gone_log WHERE run_id = %s AND reason = 'not_listed')",
-                    (run_id,))
+                    "(SELECT id FROM approve_absent WHERE decision = ANY(%(close)s::text[]))", params)
         deactivated = cur.rowcount
+        cur.execute("SELECT decision, count(*) AS n FROM approve_absent GROUP BY 1")
+        decisions = {r["decision"]: r["n"] for r in cur.fetchall()}
+        # Misses: a page that shows the job open resets it; a first miss on a
+        # fully read list counts one (once per run); a partial list counts
+        # nothing. Jobs this scrape did list, and closed jobs, start over.
+        cur.execute("""
+            INSERT INTO job_link_checks (job_id, misses, last_miss_run)
+            SELECT id, CASE WHEN decision = 'keep_open' THEN 0 ELSE 1 END,
+                   CASE WHEN decision = 'keep_open' THEN NULL ELSE %(run_id)s END
+            FROM approve_absent
+            WHERE decision = 'keep_open' OR (decision = 'keep_wait' AND stage = ANY(%(full)s::text[]))
+            ON CONFLICT (job_id) DO UPDATE SET
+                misses = CASE WHEN EXCLUDED.misses = 0 THEN 0
+                              WHEN job_link_checks.last_miss_run = %(run_id)s THEN job_link_checks.misses
+                              ELSE job_link_checks.misses + 1 END,
+                last_miss_run = EXCLUDED.last_miss_run""", params)
+        cur.execute("""
+            DELETE FROM job_link_checks k USING jobs j
+            WHERE k.job_id = j.id
+              AND (k.job_id IN (SELECT id FROM approve_absent WHERE decision = ANY(%(close)s::text[]))
+                   OR (j.is_active AND k.job_id NOT IN (SELECT id FROM approve_absent)
+                       AND j.company_id IN (SELECT company_id FROM scrape_company_status
+                                            WHERE run_id = %(run_id)s AND stage = ANY(%(returned)s::text[]))))
+            """, params)
 
         cur.execute(
             """INSERT INTO jobs (company_id, title, department, location, date_posted, source_url, raw_text)
@@ -724,6 +783,7 @@ def approve_all():
             "promoted": promoted,
             "reactivated": reactivated,
             "deactivated": deactivated,
+            "not_listed_by_decision": decisions,
             "duplicates_closed": duplicates,
             "staging_rows_deleted": cleared,
             "active_jobs_total": active_total,

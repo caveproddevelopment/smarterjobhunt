@@ -51,6 +51,10 @@ check; the admin button still works too. A failed run's leftover rows in
 jobs_staging are discarded the same way, so the next type can start.
 
 Auto-promotion:
+  LINK_CHECK_MAX    most job links checked per run (default 6000), oldest
+                    misses first; LINK_CHECK_MINUTES time cap (default 45),
+                    LINK_CHECK_WORKERS (12), LINK_CHECK_PER_HOST (2),
+                    LINK_CHECK_PAUSE seconds between requests to a host (0.3)
   AUTO_PROMOTE      1 (default) to promote automatically; 0 to go back to
                     waiting for the admin panel's button
   ADMIN_API_KEY     the backend's admin key (in Railway, set it to the
@@ -80,18 +84,46 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 import psycopg2
 import psycopg2.extras
 import requests
 
 from agent.company_source import company_type_db_values
+from agent.link_check import check_link
 from agent.url_normalize import JOB_URL_NORM_SQL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# Link check (step after finalize): every live job the scrape didn't find, at
+# companies whose scrape returned a list, has its own link opened. Keep
+# RETURNED_STAGES and the job_link_checks table in step with
+# backend/routes/staging.py.
+RETURNED_STAGES = ("ok_ats_api", "ok_career_scrape", "ats_api_empty_board",
+                   "ok_ats_api_partial", "ok_career_scrape_partial")
+LINK_CHECK_MAX = int(os.environ.get("LINK_CHECK_MAX") or 6000)
+LINK_CHECK_MINUTES = float(os.environ.get("LINK_CHECK_MINUTES") or 45)
+LINK_CHECK_WORKERS = int(os.environ.get("LINK_CHECK_WORKERS") or 12)
+LINK_CHECK_PER_HOST = int(os.environ.get("LINK_CHECK_PER_HOST") or 2)
+LINK_CHECK_PAUSE = float(os.environ.get("LINK_CHECK_PAUSE") or 0.3)
+LINK_CHECKS_DDL = """
+CREATE TABLE IF NOT EXISTS job_link_checks (
+    job_id        INTEGER PRIMARY KEY,
+    misses        INTEGER NOT NULL DEFAULT 0,
+    last_miss_run INTEGER,
+    result        TEXT,
+    http_status   INTEGER,
+    detail        TEXT,
+    checked_run   INTEGER,
+    checked_at    TIMESTAMPTZ
+);
+"""
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -433,6 +465,64 @@ class Cycle:
             "breakdown": {k: v for k, v in self.cur.fetchall()},
         }
 
+    # ---- link check --------------------------------------------------
+    def link_check(self):
+        """Open the link of every live job this scrape didn't find, at
+        companies whose scrape returned a list, and record whether the
+        posting is still open (job_link_checks). The backend closes a job only
+        when its link says closed, or when it isn't listed on 2 scrapes in a
+        row and its link didn't show it open. Same company scope and link
+        matching as the backend's COMPANY_STATS_CTE (backend/routes/staging.py)."""
+        self.cur.execute(LINK_CHECKS_DDL)
+        self.conn.commit()
+        self.cur.execute("""
+            SELECT j.id, j.title, j.source_url
+            FROM jobs j
+            JOIN scrape_company_status o ON o.company_id = j.company_id AND o.run_id = %s
+            LEFT JOIN job_link_checks k ON k.job_id = j.id
+            WHERE j.is_active AND o.stage = ANY(%s)
+              AND coalesce(k.checked_run, 0) <> %s
+              AND NOT EXISTS (SELECT 1 FROM jobs_staging s
+                              WHERE s.company_id = j.company_id AND s.source_url IS NOT NULL
+                                AND job_url_norm_v1(s.source_url) = job_url_norm_v1(j.source_url))
+            ORDER BY coalesce(k.misses, 0) DESC, j.id
+            LIMIT %s""", (self.run_id, list(RETURNED_STAGES), self.run_id, LINK_CHECK_MAX))
+        rows = self.cur.fetchall()
+        log(f"link check: {len(rows)} jobs the scrape didn't find")
+        counts = Counter()
+        deadline = time.time() + LINK_CHECK_MINUTES * 60
+        host_locks = defaultdict(lambda: threading.Semaphore(LINK_CHECK_PER_HOST))
+        local = threading.local()
+
+        def one(row):
+            jid, title, url = row
+            if time.time() > deadline:
+                return jid, None
+            if not hasattr(local, "s"):
+                local.s = requests.Session()
+            with host_locks[(urlparse(url or "").hostname or "").lower()]:
+                res = check_link(url, title, local.s)
+                time.sleep(LINK_CHECK_PAUSE)
+            return jid, res
+
+        with ThreadPoolExecutor(max_workers=LINK_CHECK_WORKERS) as pool:
+            for jid, res in pool.map(one, rows):
+                if res is None:
+                    counts["not checked (time budget)"] += 1
+                    continue
+                result, status, detail = res
+                counts[result] += 1
+                self.cur.execute("""
+                    INSERT INTO job_link_checks (job_id, result, http_status, detail, checked_run, checked_at)
+                    VALUES (%s, %s, %s, %s, %s, now())
+                    ON CONFLICT (job_id) DO UPDATE SET result = EXCLUDED.result,
+                        http_status = EXCLUDED.http_status, detail = EXCLUDED.detail,
+                        checked_run = EXCLUDED.checked_run, checked_at = EXCLUDED.checked_at""",
+                                 (jid, result, status, (detail or "")[:300], self.run_id))
+                self.conn.commit()
+        self.stats["link_check"] = {"jobs": len(rows), **counts}
+        log(f"link check: {dict(counts)}")
+
     def browser_check(self):
         """Launch the scraper's browser once before scraping anything. If it
         can't start (missing executable, broken build), fail the run here:
@@ -485,6 +575,8 @@ class Cycle:
                 log("backfill 2 skipped: nothing missing")
             self.save(step="finalize")
             self.finalize()
+            self.save(step="link_check")
+            self.link_check()
             self.save(step="awaiting_approval", status="awaiting_approval", finished=True)
             log(f"run #{self.run_id} done: {self.stats['final']['ready_to_promote']} jobs ready to promote")
         except Exception as e:
