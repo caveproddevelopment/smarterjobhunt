@@ -599,6 +599,7 @@ def test_unclear_links_are_checked_three_times(db, monkeypatch):
         return rc
     monkeypatch.setattr(D.subprocess, "call", scrape_and_record)
     monkeypatch.setattr(D, "LINK_CHECK_RETRY_WAIT", 0)
+    monkeypatch.setattr(D, "LINK_CHECK_RENDER", False)
     seen = []
 
     def fake_check(link, title, session=None):
@@ -620,3 +621,46 @@ def test_unclear_links_are_checked_three_times(db, monkeypatch):
                 "JOIN jobs j ON j.id = k.job_id ORDER BY 1")
     assert cur.fetchall() == [("a/dead", "closed", 1), ("a/flaky", "open", 2),
                               ("a/stuck", "unclear", 3)]
+
+
+def test_browser_settles_what_a_plain_request_could_not(db, monkeypatch):
+    """2026-12-17: a JavaScript page a plain request can't read is opened in
+    a browser in the same pass (like the description backfill); a feed's own
+    "unclear" (e.g. Workday 429) is not."""
+    url, conn = db
+    cur = conn.cursor()
+    cur.execute("INSERT INTO companies (name, company_type) VALUES ('B', 'creative_jobs')")
+    for link in ("b/listed", "b/js-open", "b/js-dead", "b/wd-busy"):
+        cur.execute("INSERT INTO jobs (company_id, title, source_url, raw_text) "
+                    "SELECT id, 'Old', %s, 'x' FROM companies WHERE name='B'", (link,))
+    conn.commit()
+    calls, envs = [], []
+    tools = fake_tools(conn, calls, {1: [("B", "b/listed", None)]}, envs)
+
+    def scrape_and_record(cmd, cwd=None, env=None):
+        rc = tools(cmd, cwd, env)
+        if cmd[1] == "run_ingestion_db_async.py":
+            cur.execute("INSERT INTO scrape_company_status (run_id, company_id, stage, failed) "
+                        "SELECT %s, id, 'ok_career_scrape', false FROM companies "
+                        "ON CONFLICT DO NOTHING", (int(env["PIPELINE_RUN_ID"]),))
+            conn.commit()
+        return rc
+    monkeypatch.setattr(D.subprocess, "call", scrape_and_record)
+    monkeypatch.setattr(D, "LINK_CHECK_RETRY_WAIT", 0)
+    monkeypatch.setattr(D, "check_link", lambda link, title, session=None:
+                        ("unclear", 429, "workday api: http 429") if link == "b/wd-busy"
+                        else ("unclear", 200, "title not on page"))
+    rendered = []
+
+    async def fake_render(rows, deadline, pages):
+        rendered.append(sorted(r[2] for r in rows))
+        return {r[0]: (("open", 200, "browser: title on page") if r[2] == "b/js-open"
+                       else ("closed", 200, "browser: page says 'no longer available'")) for r in rows}
+    monkeypatch.setattr(D, "render_checks", fake_render)
+
+    assert D.main(["--company-type", "creative_jobs", "--database-url", url]) == 0
+    assert rendered[0] == ["b/js-dead", "b/js-open"]          # never the Workday 429
+    cur.execute("SELECT j.source_url, k.result, k.attempts FROM job_link_checks k "
+                "JOIN jobs j ON j.id = k.job_id ORDER BY 1")
+    assert cur.fetchall() == [("b/js-dead", "closed", 1), ("b/js-open", "open", 1),
+                              ("b/wd-busy", "unclear", 3)]
