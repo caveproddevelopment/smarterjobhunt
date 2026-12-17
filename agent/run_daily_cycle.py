@@ -78,6 +78,7 @@ Options:
     --backfill2-minutes  time cap for backfill 2 (default 120)
 """
 import argparse
+import asyncio
 import datetime
 import io
 import json
@@ -96,7 +97,7 @@ import psycopg2.extras
 import requests
 
 from agent.company_source import company_type_db_values
-from agent.link_check import check_link
+from agent.link_check import check_link, render_checks, worth_rendering
 from agent.url_normalize import JOB_URL_NORM_SQL
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,6 +121,12 @@ LINK_CHECK_PAUSE = float(os.environ.get("LINK_CHECK_PAUSE") or 0.3)
 LINK_CHECK_TRIES = int(os.environ.get("LINK_CHECK_TRIES") or 3)
 LINK_CHECK_RETRY_WAIT = float(os.environ.get("LINK_CHECK_RETRY_WAIT") or 60)
 LINK_CHECK_RETRY_MINUTES = float(os.environ.get("LINK_CHECK_RETRY_MINUTES") or 20)
+# Browser step (2026-12-17): links a plain request couldn't read are opened in
+# headless Chromium each pass, like the description backfill does.
+# LINK_CHECK_RENDER=0 turns it off; LINK_CHECK_RENDER_MINUTES caps it per pass.
+LINK_CHECK_RENDER = (os.environ.get("LINK_CHECK_RENDER") or "1") != "0"
+LINK_CHECK_RENDER_PAGES = int(os.environ.get("LINK_CHECK_RENDER_PAGES") or 4)
+LINK_CHECK_RENDER_MINUTES = float(os.environ.get("LINK_CHECK_RENDER_MINUTES") or 30)
 LINK_CHECKS_DDL = """
 CREATE TABLE IF NOT EXISTS job_link_checks (
     job_id        INTEGER PRIMARY KEY,
@@ -543,28 +550,39 @@ class Cycle:
 
             pc = Counter()
             unclear_ids = set()
+            got = {}
             with ThreadPoolExecutor(max_workers=LINK_CHECK_WORKERS) as pool:
                 for jid, res in pool.map(one, pending):
                     if res is None:
                         pc["not checked (time budget)"] += 1
-                        continue
-                    result, status, detail = res
-                    pc[result] += 1
-                    final[jid] = result
-                    if result == "unclear":
-                        unclear_ids.add(jid)
-                    # attempts = how many checks this run; the backend closes
-                    # a job still "unclear" after LINK_CHECK_TRIES of them.
-                    self.cur.execute("""
-                        INSERT INTO job_link_checks (job_id, result, http_status, detail,
-                                                     checked_run, checked_at, attempts)
-                        VALUES (%s, %s, %s, %s, %s, now(), %s)
-                        ON CONFLICT (job_id) DO UPDATE SET result = EXCLUDED.result,
-                            http_status = EXCLUDED.http_status, detail = EXCLUDED.detail,
-                            checked_run = EXCLUDED.checked_run, checked_at = EXCLUDED.checked_at,
-                            attempts = EXCLUDED.attempts""",
-                                     (jid, result, status, (detail or "")[:300], self.run_id, attempt))
-                    self.conn.commit()
+                    else:
+                        got[jid] = res
+            # Browser step for what a plain request couldn't read.
+            to_render = [r for r in pending if r[0] in got and worth_rendering(got[r[0]][0], got[r[0]][2])]
+            if LINK_CHECK_RENDER and to_render:
+                log(f"link check pass {attempt}: opening {len(to_render)} unclear links in a browser")
+                rendered = asyncio.run(render_checks(
+                    to_render, time.time() + LINK_CHECK_RENDER_MINUTES * 60, LINK_CHECK_RENDER_PAGES))
+                pc["browser opened"] = len(rendered)
+                pc["browser settled"] = sum(1 for v in rendered.values() if v[0] != "unclear")
+                got.update(rendered)
+            for jid, (result, status, detail) in got.items():
+                pc[result] += 1
+                final[jid] = result
+                if result == "unclear":
+                    unclear_ids.add(jid)
+                # attempts = how many checks this run; the backend closes
+                # a job still "unclear" after LINK_CHECK_TRIES of them.
+                self.cur.execute("""
+                    INSERT INTO job_link_checks (job_id, result, http_status, detail,
+                                                 checked_run, checked_at, attempts)
+                    VALUES (%s, %s, %s, %s, %s, now(), %s)
+                    ON CONFLICT (job_id) DO UPDATE SET result = EXCLUDED.result,
+                        http_status = EXCLUDED.http_status, detail = EXCLUDED.detail,
+                        checked_run = EXCLUDED.checked_run, checked_at = EXCLUDED.checked_at,
+                        attempts = EXCLUDED.attempts""",
+                                 (jid, result, status, (detail or "")[:300], self.run_id, attempt))
+            self.conn.commit()
             passes.append({"pass": attempt, "checked": len(pending), **pc})
             log(f"link check pass {attempt}: {dict(pc)}")
             pending = [r for r in pending if r[0] in unclear_ids]
