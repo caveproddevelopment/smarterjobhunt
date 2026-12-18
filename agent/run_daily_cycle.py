@@ -85,6 +85,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -355,14 +356,26 @@ class Cycle:
     def scrape(self, n, workers, names=None):
         cmd = [sys.executable, "run_ingestion_db_async.py", "--company-type", self.type,
                "--max-workers", str(workers)]
+        path = None
         if names is not None:
-            path = f"/tmp/daily_retry_{n}.txt"
-            with open(path, "w", encoding="utf-8") as f:
+            # A fresh file for every retry, removed afterwards. A fixed name
+            # (/tmp/daily_retry_2.txt) broke runs 36 and 37: a manual run
+            # from the Railway console (root) left the file behind, and the
+            # worker (user) wasn't allowed to overwrite it.
+            fd, path = tempfile.mkstemp(prefix=f"daily_retry_{self.run_id}_{n}_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write("\n".join(names) + "\n")
             cmd += ["--companies-file", path]
         log(f"scrape {n}: {' '.join(cmd[1:])}")
-        # The scraper records each company's outcome against this run.
-        rc = subprocess.call(cmd, cwd=HERE, env={**os.environ, "PIPELINE_RUN_ID": str(self.run_id)})
+        try:
+            # The scraper records each company's outcome against this run.
+            rc = subprocess.call(cmd, cwd=HERE, env={**os.environ, "PIPELINE_RUN_ID": str(self.run_id)})
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         staged = self.one("SELECT count(*) FROM jobs_staging")
         zero = self.zero_job_companies()
         self.stats[f"scrape_{n}"] = {"exit_code": rc, "staged_rows_after": staged,
