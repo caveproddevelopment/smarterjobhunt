@@ -60,6 +60,9 @@ def db():
     admin.close()
 
 
+RETRY_FILES = []      # (path, company names) of each --companies-file, as the scraper saw it
+
+
 def fake_tools(conn, calls, scrape_results, envs=None):
     """scrape_results[n] = list of (company, url, text) rows scrape n adds.
     envs (optional) collects the PIPELINE_RUN_ID each scrape was given."""
@@ -70,6 +73,9 @@ def fake_tools(conn, calls, scrape_results, envs=None):
         calls.append(cmd[1:])
         if env is not None:
             envs.append(env.get("PIPELINE_RUN_ID"))
+        if "--companies-file" in cmd:            # read it now: it is removed afterwards
+            path = cmd[cmd.index("--companies-file") + 1]
+            RETRY_FILES.append((path, open(path, encoding="utf-8").read().split()))
         if cmd[1] == "run_ingestion_db_async.py":
             n = sum(1 for c in calls if c[0] == "run_ingestion_db_async.py")
             for name, url, text in scrape_results.get(n, []):
@@ -109,8 +115,8 @@ def test_full_cycle_stops_at_awaiting_approval(db, monkeypatch):
     scrapes = [c for c in calls if c[0] == "run_ingestion_db_async.py"]
     assert len(scrapes) == 3
     assert "--companies-file" in scrapes[1] and "--companies-file" in scrapes[2]
-    assert open("/tmp/daily_retry_2.txt").read().split() == ["B", "C", "D"]
-    assert open("/tmp/daily_retry_3.txt").read().split() == ["C", "D"]
+    assert [names for _, names in RETRY_FILES[-2:]] == [["B", "C", "D"], ["C", "D"]]
+    assert not any(os.path.exists(p) for p, _ in RETRY_FILES)      # cleaned up
     backfills = [c for c in calls if c[0] == "run_description_backfill.py"]
     assert len(backfills) == 2 and "--per-host" in backfills[1]
 
@@ -664,3 +670,27 @@ def test_browser_settles_what_a_plain_request_could_not(db, monkeypatch):
                 "JOIN jobs j ON j.id = k.job_id ORDER BY 1")
     assert cur.fetchall() == [("b/js-dead", "closed", 1), ("b/js-open", "open", 1),
                               ("b/wd-busy", "unclear", 3)]
+
+
+def test_retry_file_left_by_another_user_does_not_break_the_run(db, monkeypatch):
+    """Runs 36/37: a root-owned /tmp/daily_retry_2.txt from a console run made
+    the worker fail with PermissionError. Retry files are now unique per run."""
+    url, conn = db
+    cur = conn.cursor()
+    cur.executemany("INSERT INTO companies (name, company_type) VALUES (%s, 'funded')", [("A",), ("B",)])
+    conn.commit()
+    real_open = open
+
+    def guarded_open(path, *a, **k):
+        if str(path).startswith("/tmp/daily_retry_2") and "w" in (a[0] if a else k.get("mode", "r")):
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, *a, **k)
+    monkeypatch.setattr("builtins.open", guarded_open)
+    calls = []
+    monkeypatch.setattr(D.subprocess, "call", fake_tools(conn, calls, {1: [("A", "a/1", None)]}))
+    assert D.main(["--company-type", "funded", "--database-url", url]) == 0
+    retries = [c for c in calls if c[0] == "run_ingestion_db_async.py" and "--companies-file" in c]
+    assert retries and all("/daily_retry_" in c[c.index("--companies-file") + 1] for c in retries)
+    cur.execute("SELECT status FROM pipeline_runs")
+    assert cur.fetchone()[0] != "failed"
+    conn.commit()
