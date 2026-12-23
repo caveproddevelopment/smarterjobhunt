@@ -1,0 +1,73 @@
+name: Deploy frontend to Hostinger
+
+# Builds frontend/ and uploads frontend/dist to the Hostinger site over FTP.
+# Runs on every push to main that touches the frontend, or by hand from the
+# Actions tab ("Run workflow").
+#
+# Setup (Settings -> Secrets and variables -> Actions):
+#   secrets:   FTP_SERVER, FTP_USERNAME, FTP_PASSWORD  (hPanel -> Files -> FTP Accounts)
+#   variable:  FTP_SERVER_DIR  folder of the site, relative to the FTP login,
+#              ending in "/" (e.g. "domains/www.jobbeggar.com/public_html/")
+# Until the FTP secrets exist the build still runs, and the upload is skipped.
+
+on:
+  push:
+    branches: [main]
+    paths: ["frontend/**", ".github/workflows/deploy-frontend.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        working-directory: frontend
+        # These three values end up in the public JavaScript bundle anyway, so
+        # they are not secrets. A repository variable of the same name wins.
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://smarterjobhunt-production.up.railway.app' }}
+          VITE_GOOGLE_CLIENT_ID: ${{ vars.VITE_GOOGLE_CLIENT_ID || '876859889543-6bfkelmlk519nrlufn2fqp73c15ho9mc.apps.googleusercontent.com' }}
+          VITE_META_PIXEL_ID: ${{ vars.VITE_META_PIXEL_ID || '810165061607561' }}
+        run: |
+          npm run build
+          test -f dist/index.html && test -f dist/.htaccess
+
+      - name: Check FTP settings
+        id: ftp
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_SERVER_DIR: ${{ vars.FTP_SERVER_DIR }}
+        run: |
+          if [ -z "$FTP_SERVER" ] || [ -z "$FTP_SERVER_DIR" ]; then
+            echo "::warning::FTP_SERVER secret or FTP_SERVER_DIR variable not set; skipping upload."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload to Hostinger
+        if: steps.ftp.outputs.ready == 'true'
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ftps
+          local-dir: frontend/dist/
+          server-dir: ${{ vars.FTP_SERVER_DIR }}
