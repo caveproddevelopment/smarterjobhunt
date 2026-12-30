@@ -23,6 +23,9 @@ Where descriptions come from, per job (see agent/description_fetch.py):
 
 Politeness and limits:
     --per-host 2       at most 2 requests at a time to any one site, 0.5s apart
+                       (all Workday companies count as one site: Workday
+                       rate-limits across tenants; a 429 is retried later
+                       in the same pass, up to MAX_REQUEUES_429 times)
     --limit 20000      unique job links per run
     --max-minutes 120  stop starting new fetches after this long
 Failures: each failed link is recorded in description_fetch_failures and
@@ -71,6 +74,13 @@ from agent.description_fetch import (JUNK_DESCRIPTION_SQL, MIN_DESCRIPTION_CHARS
                                      fetch_description)
 
 PER_HOST_DELAY_SECONDS = 0.5
+# Workday is paced more gently than other sites: every Workday company goes
+# through one shared slot pool (see _SHARED_API_HOST) of at most
+# ats_api.PER_HOST_LIMIT["workday"] requests at a time, each slot waiting this
+# long after every request. At ~0.5-1 s per Workday call that is roughly one
+# request a second overall, about 4,000 an hour, the same gentle pace as the
+# scrape's Workday listing calls.
+WORKDAY_DELAY_SECONDS = 1.0
 JOB_TIMEOUT_SECONDS = 90
 
 FAILURES_DDL = """
@@ -88,13 +98,27 @@ CREATE TABLE IF NOT EXISTS description_fetch_failures (
 
 # Shared API hosts: all companies on these platforms hit the same server,
 # so they share one per-host limit.
+#
+# Workday: every company has its own <tenant>.wdN.myworkdayjobs.com name, but
+# they sit behind Workday's shared servers, which rate-limit us across
+# tenants. Keyed per tenant, the backfill sent 2 requests at a time to each
+# of dozens of Workday companies at once, and Workday answered 429 (6,050
+# links in one week of runs, Dec 2026). The scrape already caps Workday at 2
+# requests at a time overall (ats_api.WORKDAY_MAX_CONCURRENT); this does the
+# same for descriptions.
 _SHARED_API_HOST = {
     "smartrecruiters": "api.smartrecruiters.com",
     "greenhouse":      "boards-api.greenhouse.io",
     "lever":           "api.lever.co",
     "gem":             "api.gem.com",
     "dover":           "jobs.dover.com",
+    "workday":         "workday (all tenants)",
 }
+
+# A link that still gets HTTP 429 (after ats_api's own waits) goes back to
+# the end of the queue this many times, so it is retried later in the same
+# pass once the site has cooled down, instead of waiting for the next run.
+MAX_REQUEUES_429 = 2
 
 
 def host_key(url: str) -> str:
@@ -105,6 +129,13 @@ def host_key(url: str) -> str:
         return urlsplit(url).hostname or "?"
     except Exception:
         return "?"
+
+
+def delay_after(url: str) -> float:
+    """Pause after each request, before the site's slot is free again."""
+    if ats_api.detail_source_for_url(url) == "workday":
+        return WORKDAY_DELAY_SECONDS
+    return PER_HOST_DELAY_SECONDS
 
 
 def interleave_by_host(links: list[tuple]) -> list[tuple]:
@@ -281,6 +312,7 @@ async def run_fetches(todo, writer: Writer, *, concurrency: int, per_host: int,
     by_source_ok = Counter()
     by_source_fail = Counter()
     errors = Counter()
+    requeued = Counter()        # (company_id, url) -> times put back after a 429
     host_sems: dict[str, asyncio.Semaphore] = {}
 
     def host_sem(url: str) -> asyncio.Semaphore:
@@ -316,7 +348,13 @@ async def run_fetches(todo, writer: Writer, *, concurrency: int, per_host: int,
                     res = FetchResult(False, source="?", error=f"timeout >{JOB_TIMEOUT_SECONDS}s", transient=True)
                 except Exception as e:   # fetch_description shouldn't raise; be safe
                     res = FetchResult(False, source="?", error=f"crash {type(e).__name__}: {e}"[:200])
-                await asyncio.sleep(PER_HOST_DELAY_SECONDS)   # small gap between requests to one site
+                await asyncio.sleep(delay_after(url))   # gap between requests to one site
+            if (not res.ok and res.error == "http_429"
+                    and requeued[(company_id, url)] < MAX_REQUEUES_429):
+                requeued[(company_id, url)] += 1
+                stats["requeued_429"] += 1
+                queue.put_nowait((company_id, url, _n))
+                continue
             try:
                 if res.ok:
                     writer.success(company_id, url, res.text)
@@ -453,6 +491,8 @@ async def main(argv=None) -> int:
         print(f"Descriptions filled:      {st['filled']}  ({writer.rows_updated} row(s) updated)")
         print(f"Failed (counts a try):    {st['failed']}")
         print(f"Failed (429/5xx/timeout): {st['failed_transient']}  (not counted; retried next run)")
+        if st["requeued_429"]:
+            print(f"Rate-limited, retried later in this run: {st['requeued_429']}")
         if st["not_started_time_limit"]:
             print(f"Not started (time limit): {st['not_started_time_limit']}")
         if st["db_error"]:
