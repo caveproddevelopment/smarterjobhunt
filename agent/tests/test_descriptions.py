@@ -536,3 +536,68 @@ def test_api_short_text_dropped_when_page_is_gone():
         res = asyncio.run(DF.fetch_description(
             "https://x.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/1", None))
     assert not res.ok and res.error == "http_404"
+
+
+# ── Workday rate limits in the description backfill (2026-12-30) ────────────
+
+def test_all_workday_tenants_share_one_backfill_limit():
+    a = BF.host_key("https://homedepot.wd5.myworkdayjobs.com/CareerDepot/job/Atlanta/Assoc_R1")
+    b = BF.host_key("https://stryker.wd1.myworkdayjobs.com/StrykerCareers/job/Kalamazoo/Eng_R2")
+    assert a == b == BF._SHARED_API_HOST["workday"]
+    assert BF.host_key("https://a.example.com/j/1") == "a.example.com"
+
+
+def test_workday_detail_waits_and_retries_on_429():
+    ok = _Resp({"jobPostingInfo": {"jobDescription": "<p>" + "Run the plant. " * 20 + "</p>"}})
+    limited = _Resp({}, status=429)
+    limited.headers = {"Retry-After": "7"}
+    with mock.patch.object(ats_api.requests, "get", side_effect=[limited, ok]) as g, \
+         mock.patch.object(ats_api.time, "sleep") as sl:
+        source, text = ats_api.detail_for_url("https://acme.wd5.myworkdayjobs.com/C/job/X/Y_R1")
+    assert source == "workday" and text.startswith("Run the plant.")
+    assert g.call_count == 2
+    assert sl.call_args_list == [mock.call(7)]          # Retry-After honoured (above the 5 s floor)
+
+
+def test_workday_detail_still_429_after_retries_is_transient():
+    with mock.patch.object(ats_api.requests, "get", return_value=_Resp({}, status=429)) as g, \
+         mock.patch.object(ats_api.time, "sleep") as sl:
+        res = asyncio.run(DF.fetch_description("https://acme.wd5.myworkdayjobs.com/C/job/X/Y_R1", None))
+    assert not res.ok and res.transient and res.error == "http_429"
+    assert g.call_count == 1 + len(ats_api.WORKDAY_DETAIL_429_WAITS)
+    assert sum(c.args[0] for c in sl.call_args_list) <= 2 * ats_api.WORKDAY_DETAIL_MAX_RETRY_AFTER
+
+
+def test_workday_backfill_pace_is_gentle():
+    """At most 2 Workday requests in flight across ALL Workday companies, each
+    slot pausing 1 s after every call: about one request a second overall."""
+    wd = "https://homedepot.wd5.myworkdayjobs.com/CareerDepot/job/Atlanta/Assoc_R1"
+    assert ats_api.PER_HOST_LIMIT["workday"] <= 2
+    assert BF.delay_after(wd) >= 1.0
+    assert BF.delay_after("https://a.example.com/j/1") == BF.PER_HOST_DELAY_SECONDS
+
+
+def test_workday_slot_pool_is_shared_and_capped():
+    calls_in_flight, peak = 0, 0
+
+    async def fake(url, renderer):
+        nonlocal calls_in_flight, peak
+        calls_in_flight += 1
+        peak = max(peak, calls_in_flight)
+        await asyncio.sleep(0.01)
+        calls_in_flight -= 1
+        return DF.FetchResult(True, text="x" * 200, source="workday")
+
+    class W:
+        rows_updated = 0
+        def success(self, *a): pass
+        def failure(self, *a, **k): pass
+        def flush(self): pass
+
+    todo = [(i, f"https://t{i}.wd5.myworkdayjobs.com/S/job/X/Y_R{i}", 1) for i in range(12)]
+    with mock.patch.object(BF, "fetch_description", fake), \
+         mock.patch.object(BF, "WORKDAY_DELAY_SECONDS", 0):
+        out = asyncio.run(BF.run_fetches(todo, W(), concurrency=16, per_host=2,
+                                         max_seconds=60, render=False, render_pages=1))
+    assert out["stats"]["filled"] == 12
+    assert peak == 2          # 12 different companies, still never more than 2 at once

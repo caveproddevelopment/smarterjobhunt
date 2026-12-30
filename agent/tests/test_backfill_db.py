@@ -177,6 +177,34 @@ def test_transient_failure_not_counted(db):
               ("%new-1",))[0] == (0, "http_429")
 
 
+def test_rate_limited_link_retried_later_in_the_same_pass(db, capsys):
+    """A 429 goes back to the end of the queue (MAX_REQUEUES_429 times) instead
+    of waiting for the next run; one that keeps failing is recorded, untried."""
+    url, conn = db
+    _seed(conn)
+    calls = []
+
+    async def fake(u, r):
+        calls.append(u)
+        if u.endswith("new-1") and calls.count(u) == 1:
+            return FetchResult(False, source="workday", error="http_429", transient=True)
+        if u.endswith("new-2"):
+            return FetchResult(False, source="workday", error="http_429", transient=True)
+        return FetchResult(True, text=DESC, source="workday")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(BF, "fetch_description", fake)
+        asyncio.run(BF.main(["--database-url", url]))
+    assert calls.count("https://acme.example.com/j/new-1") == 2
+    assert calls.count("https://acme.example.com/j/new-2") == 1 + BF.MAX_REQUEUES_429
+    got = dict(_q(conn, "SELECT title, raw_text FROM jobs_staging"))
+    assert got["New 1"] == DESC
+    fails = dict(_q(conn, "SELECT source_url, tries FROM description_fetch_failures"))
+    assert "https://acme.example.com/j/new-1" not in fails
+    assert fails["https://acme.example.com/j/new-2"] == 0          # transient: not counted
+    assert "Rate-limited, retried later in this run: 3" in capsys.readouterr().out
+
+
 def test_recovery_mode_on_backup_table(db):
     url, conn = db
     _old, new = _seed(conn)
