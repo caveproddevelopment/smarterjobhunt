@@ -840,10 +840,34 @@ def _get_json(url: str, **kw):
     return r.json()
 
 
+# Workday rate-limits job-detail calls the same way it does listings (one week
+# of description backfills, Dec 2026: 6,050 Workday links failed with HTTP 429
+# and the second pass, minutes later, hit the same limit). Wait and retry the
+# same call; the backfill also runs every Workday site through one shared
+# concurrency limit (run_description_backfill._SHARED_API_HOST). Worst case
+# 3 requests x DETAIL_TIMEOUT (15 s) + 2 waits of at most 20 s = 85 s, under
+# the backfill's 90 s per-job timeout.
+WORKDAY_DETAIL_429_WAITS = (5, 15)      # seconds; then the 429 is reported (transient)
+WORKDAY_DETAIL_MAX_RETRY_AFTER = 20
+
+
+def _workday_get_json(url: str):
+    for wait in (*WORKDAY_DETAIL_429_WAITS, None):
+        r = requests.get(url, headers=HEADERS, timeout=DETAIL_TIMEOUT)
+        if r.status_code != 429 or wait is None:
+            r.raise_for_status()
+            return r.json()
+        try:
+            wait = max(wait, min(int(r.headers.get("Retry-After", "")), WORKDAY_DETAIL_MAX_RETRY_AFTER))
+        except (TypeError, ValueError):
+            pass
+        time.sleep(wait)
+
+
 def detail_workday(host: str, tenant: str, site: str, path: str) -> str:
     if not path:
         return ""
-    info = _get_json(f"https://{host}/wday/cxs/{tenant}/{site}{path}").get("jobPostingInfo") or {}
+    info = _workday_get_json(f"https://{host}/wday/cxs/{tenant}/{site}{path}").get("jobPostingInfo") or {}
     return make_snippet(info.get("jobDescription", ""), is_html=True)
 
 
@@ -1107,8 +1131,9 @@ _ANCHOR_PATTERNS = [
 
 # Max concurrent requests per site for these sources, below the backfill's
 # --per-host when lower. UKG: 28 companies share 3 hosts, and its pages are
-# slower than the ATS APIs.
-PER_HOST_LIMIT = {"ukg": 1}
+# slower than the ATS APIs. Workday: one pool for ALL Workday companies (the
+# backfill keys them together), same cap as the scrape's listing calls.
+PER_HOST_LIMIT = {"ukg": 1, "workday": WORKDAY_MAX_CONCURRENT}
 
 ANCHOR_HOST_LIKE = tuple(h for *_, hosts in _ANCHOR_PATTERNS for h in hosts)
 
